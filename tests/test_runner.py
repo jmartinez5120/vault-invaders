@@ -1,0 +1,37 @@
+import pytest
+
+from vi_agent.runner import MAX_OUTPUT, TRUNCATION_MARKER, redact, run_with_secret
+
+ENTRY = {"password": "s3cr3t-P@ss", "username": "admin", "hostname": "db"}
+
+
+def test_secret_injected_and_redacted():
+    r = run_with_secret(["/bin/sh", "-c", 'echo "pw=$PGPASSWORD"'], {"PGPASSWORD": "password"}, ENTRY)
+    assert r.exit_code == 0 and "s3cr3t-P@ss" not in r.stdout and "[REDACTED]" in r.stdout
+
+
+def test_redacts_base64_and_urlencoded():
+    import base64, urllib.parse
+    t = base64.b64encode(b"s3cr3t-P@ss").decode() + " " + urllib.parse.quote("s3cr3t-P@ss", safe="")
+    assert "s3cr3t" not in redact(t, ["s3cr3t-P@ss"]) and redact(t, ["s3cr3t-P@ss"]).count("[REDACTED]") == 2
+
+
+def test_redact_literal_specials_and_short():
+    assert redact("a.*b x a.*b", ["a.*b"]) == "[REDACTED] x [REDACTED]"
+    assert redact("line1\nline2 end", ["line1\nline2"]) == "[REDACTED] end"
+    assert redact("abc", ["", "b"]) == "a[REDACTED]c"
+
+
+def test_rejects_bad_field_and_env_name():
+    with pytest.raises(ValueError): run_with_secret(["/usr/bin/true"], {"X": "notes"}, ENTRY)
+    with pytest.raises(ValueError): run_with_secret(["/usr/bin/true"], {"bad-name": "password"}, ENTRY)
+
+
+def test_run_timeout_kills():
+    r = run_with_secret(["/bin/sleep", "5"], {}, ENTRY, timeout=1)
+    assert r.timed_out and r.exit_code is None
+
+
+def test_run_truncates_output():
+    r = run_with_secret(["/bin/sh", "-c", "head -c 200000 /dev/zero | tr '\\0' a"], {}, ENTRY)
+    assert r.truncated and r.stdout.endswith(TRUNCATION_MARKER) and len(r.stdout) <= MAX_OUTPUT + len(TRUNCATION_MARKER)
