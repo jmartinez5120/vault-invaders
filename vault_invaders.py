@@ -298,6 +298,7 @@ AGENT_DEFAULTS = {
 RATE_LIMIT_CHOICES = [5, 10, 30, 60]
 TIMEOUT_CHOICES = [30, 60, 120]
 TTL_KEYS = list(TTL_CHOICES)
+ALLOWLIST_WARNING = "⚠ The agent picks the args: allow only programs safe with any argv"
 AGENT_SCRIPT = str(Path(__file__).resolve().parent / "vault_agent.py")
 # Rows of the Agent Access screen, in display order.
 AGENT_ROWS = ["agent_interactive", "agent_unattended", "agent_allow_reveal",
@@ -2084,7 +2085,8 @@ class VaultApp:
             if cur == "programs":
                 self.s(row, vx+len(shown), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
             self.s(row+1, vx, "comma-separated, e.g. psql, curl", curses.color_pair(C_DIM))
-            row += 3
+            self.s(row+2, lx, ALLOWLIST_WARNING[:w-8], curses.color_pair(C_YELLOW))
+            row += 4
         else:
             self.s(row, lx, "UNRESTRICTED: agent may run ANY command with these secrets"[:w-8],
                    curses.color_pair(C_RED)|curses.A_BOLD)

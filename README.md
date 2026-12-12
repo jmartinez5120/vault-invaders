@@ -230,6 +230,11 @@ so a fully compromised process running as your user (malware) is out of scope.
   process, where other processes of the same user can read it (`ps eww <pid>`, or
   `/proc/<pid>/environ` on Linux). Keep that config file private, deny the agent access to it, and
   never allowlist `ps`, shells or interpreters for a token.
+- **The allowlist gates the program, not its arguments.** The agent chooses the argv, so an
+  allowlisted network client (`psql -h`, `curl`, `aws --endpoint-url`) can send the secret to a
+  host the agent picks, and some programs have shell escapes (`psql`'s `\!`,
+  `git -c core.sshCommand=...`). Allowlist only programs whose arguments you would accept from an
+  untrusted caller.
 - **Restricted vs unrestricted tokens.** A restricted token can only run the programs resolved
   when it was issued. An unrestricted token (Restrict commands off) can run anything with the
   secrets in its environment, which in practice means the agent can read them.
@@ -291,6 +296,16 @@ Vault Location), add that path too.
 `sandbox.filesystem` deny lists expand `~/` can depend on your Claude Code version. Verify with
 `/sandbox`, or ask the agent to run `cat ~/.vault_invaders.conf` in Bash and confirm it is denied.
 If it is not denied, use absolute paths instead (e.g. `/Users/<you>/.vault_invaders`).
+
+**Make sure your sandbox rules don't apply to the MCP server**, which must read
+`~/.vault_invaders`. The rules above are meant for the agent's own Bash commands and file tools;
+the `vault_agent.py` process needs the vault's agent files to work.
+
+**The agent socket is reachable by any process of your user.** While interactive mode is on,
+`~/.vault_invaders/agent.sock` accepts connections from every process running as you, not only
+from the MCP server. An approved `run_with_secret` hands the values to whatever process holds that
+connection, and the command shown in the modal is what that client *says* it will run. Approve
+only requests you expect, from a client you started.
 
 ## License
 
