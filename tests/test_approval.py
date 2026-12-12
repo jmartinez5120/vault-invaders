@@ -1,0 +1,384 @@
+"""Interactive approval: VaultApp.resolve_agent_request and the main-loop drain
+step, headless (no curses)."""
+import json
+import queue
+import time
+
+import pytest
+
+from vi_agent import audit
+from vi_agent.allowlist import resolve_program
+from vi_agent.ipc import AgentRequest
+from vi_agent.paths import UnsafePathError
+
+PRINTENV = resolve_program("printenv")
+
+
+class FakeServer:
+    def __init__(self):
+        self.granted = []
+        self.pending = queue.Queue()
+        self.notices = queue.Queue()
+        self.stopped = False
+
+    def grant(self, req):
+        self.granted.append(req)
+
+    def stop(self):
+        self.stopped = True
+
+
+def _make_app(vi, vi_home, monkeypatch, entries, cfg=None):
+    vi_home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setattr(vi, "CONFIG_PATH", vi_home / "vault_invaders.conf")
+    vi.save_config(dict(cfg or {}))
+    app = vi.VaultApp.__new__(vi.VaultApp)
+    app._init_secure_storage(entries, "master-pw-1")
+    app.toast_msg, app.toast_time = "", 0
+    app.agent_server = FakeServer()
+    app.agent_queue = []
+    app.agent_modal = None
+    app._agent_timeout = 60
+    app._agent_modal_since = 0.0
+    app.AGENT_MODAL_ARM = 0  # tests press keys immediately
+    return app
+
+
+@pytest.fixture
+def audit_priv(vi_home):
+    priv, pub = audit.generate_keypair()
+    audit.write_public_key(pub)
+    return priv
+
+
+def _records(priv):
+    return audit.read_all(priv).records
+
+
+def _audit_text(vi_home):
+    p = vi_home / "audit.log"
+    return p.read_text() if p.exists() else ""
+
+
+@pytest.fixture
+def app(vi_home, monkeypatch, audit_priv):
+    import vault_invaders as vi
+    return _make_app(vi, vi_home, monkeypatch, [
+        {"system": "db", "username": "u", "password": "pw", "hostname": "h1",
+         "notes": "nb", "env": "PROD"}])
+
+
+@pytest.fixture
+def app_two_envs(vi_home, monkeypatch, audit_priv):
+    import vault_invaders as vi
+    return _make_app(vi, vi_home, monkeypatch, [
+        {"system": "db", "username": "u", "password": "pw1", "env": "DEV"},
+        {"system": "db", "username": "u", "password": "pw2", "env": "PROD"}])
+
+
+def _req(tool="run_with_secret", fields=("password",), entry=None,
+         argv=("printenv", "X"), program=PRINTENV, created=None):
+    return AgentRequest(conn_id=1, client="claude-code", pid=4821, tool=tool,
+                        entry=dict(entry or {"system": "db", "username": "u"}),
+                        fields=list(fields), argv=list(argv) if argv is not None else None,
+                        program=program, created=time.time() if created is None else created)
+
+
+@pytest.fixture
+def req():
+    return _req()
+
+
+@pytest.fixture
+def req_get_secret():
+    return _req(tool="get_secret", argv=None, program=None)
+
+
+@pytest.fixture
+def req_notes_field():
+    return _req(fields=("notes",))
+
+
+@pytest.fixture
+def req_no_env():
+    return _req()
+
+
+# ---- resolve_agent_request -------------------------------------------------
+
+def test_allow_once_returns_only_requested_fields(app, req, audit_priv, vi_home):
+    from vi_agent.audit import ALLOWED_ONCE
+    resp = app.resolve_agent_request(req, ALLOWED_ONCE)
+    assert resp == {"ok": True, "fields": {"password": "pw"}}
+    assert req.response == resp
+    recs = _records(audit_priv)
+    assert recs[-1]["decision"] == ALLOWED_ONCE
+    assert recs[-1]["mode"] == "interactive" and recs[-1]["client"] == "claude-code"
+    assert recs[-1]["pid"] == 4821 and recs[-1]["program"] == PRINTENV
+    assert recs[-1]["argv"] == ["printenv", "X"] and recs[-1]["system"] == "db"
+    assert "pw" not in json.dumps(recs)
+    assert app.agent_server.granted == []
+
+
+def test_session_grant_recorded(app, req, audit_priv):
+    from vi_agent.audit import ALLOWED_SESSION
+    resp = app.resolve_agent_request(req, ALLOWED_SESSION)
+    assert resp["ok"] is True
+    assert app.agent_server.granted == [req]
+    assert _records(audit_priv)[-1]["decision"] == ALLOWED_SESSION
+
+
+def test_get_secret_blocked_when_reveal_off(app, req_get_secret, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE, DENIED
+    resp = app.resolve_agent_request(req_get_secret, ALLOWED_ONCE)
+    assert resp["ok"] is False and "raw reveal disabled" in resp["error"]
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_get_secret_allowed_when_reveal_on_never_session(vi_home, monkeypatch, audit_priv, req_get_secret):
+    import vault_invaders as vi
+    from vi_agent.audit import ALLOWED_ONCE, ALLOWED_SESSION
+    app = _make_app(vi, vi_home, monkeypatch,
+                    [{"system": "db", "username": "u", "password": "pw"}],
+                    cfg={"agent_allow_reveal": True})
+    resp = app.resolve_agent_request(req_get_secret, ALLOWED_SESSION)
+    assert resp == {"ok": True, "fields": {"password": "pw"}}
+    assert app.agent_server.granted == []  # no session grants for raw reveal
+    assert _records(audit_priv)[-1]["decision"] == ALLOWED_ONCE
+
+
+def test_disallowed_field(app, req_notes_field, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE, DENIED
+    resp = app.resolve_agent_request(req_notes_field, ALLOWED_ONCE)
+    assert resp["ok"] is False and "notes" in resp["error"]
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_ambiguous_entry_message(app_two_envs, req_no_env, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE
+    resp = app_two_envs.resolve_agent_request(req_no_env, ALLOWED_ONCE)
+    assert resp["ok"] is False
+    assert "DEV" in resp["error"] and "PROD" in resp["error"]
+    assert "pw1" not in resp["error"] and "pw2" not in resp["error"]
+
+
+def test_env_disambiguates(app_two_envs, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE
+    r = _req(entry={"system": "db", "username": "u", "env": "PROD"})
+    assert app_two_envs.resolve_agent_request(r, ALLOWED_ONCE) == {
+        "ok": True, "fields": {"password": "pw2"}}
+
+
+def test_entry_not_found(app, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE
+    r = _req(entry={"system": "nope", "username": "u"})
+    resp = app.resolve_agent_request(r, ALLOWED_ONCE)
+    assert resp["ok"] is False and "nope/u" in resp["error"]
+
+
+def test_denied(app, req, audit_priv, vi_home):
+    from vi_agent.audit import DENIED
+    resp = app.resolve_agent_request(req, DENIED)
+    assert resp == {"ok": False, "error": "denied"}
+    assert req.response == resp
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_program_mismatch_denied(app, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE, DENIED
+    r = _req(argv=["printenv"], program="/bin/sh")
+    resp = app.resolve_agent_request(r, ALLOWED_ONCE)
+    assert resp["ok"] is False and "program mismatch" in resp["error"]
+    rec = _records(audit_priv)[-1]
+    assert rec["decision"] == DENIED and rec["reason"] == "program mismatch"
+
+
+def test_run_without_argv_denied(app, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE
+    r = _req(argv=None, program=PRINTENV)
+    assert app.resolve_agent_request(r, ALLOWED_ONCE)["ok"] is False
+
+
+def test_audit_failure_fails_closed(app, req, monkeypatch, audit_priv):
+    from vi_agent.audit import ALLOWED_SESSION
+    def boom(record, pub=None):
+        raise UnsafePathError("nope")
+    monkeypatch.setattr(audit, "append", boom)
+    resp = app.resolve_agent_request(req, ALLOWED_SESSION)
+    assert resp["ok"] is False and req.response == resp
+    assert app.agent_server.granted == []
+    assert "AUDIT LOG UNAVAILABLE" in app.toast_msg
+
+
+def test_audit_missing_public_key_fails_closed(app, req, vi_home):
+    from vi_agent.audit import ALLOWED_ONCE
+    (vi_home / "audit.pub").unlink()
+    resp = app.resolve_agent_request(req, ALLOWED_ONCE)
+    assert resp["ok"] is False
+
+
+def test_lost_race_to_timeout_not_granted(app, req, audit_priv):
+    from vi_agent.audit import ALLOWED_SESSION, TIMEOUT
+    req._resolve({"ok": False, "error": "timeout"}, cancel=True)
+    resp = app.resolve_agent_request(req, ALLOWED_SESSION)
+    assert resp == {"ok": False, "error": "timeout"}
+    assert app.agent_server.granted == []
+    assert [r["decision"] for r in _records(audit_priv)] == [TIMEOUT]
+
+
+# ---- drain step ------------------------------------------------------------
+
+def test_pump_queues_request_and_opens_modal(app, req):
+    app.agent_server.pending.put(req)
+    app._agent_pump()
+    assert app.agent_modal is req and app.agent_queue == []
+    r2 = _req()
+    app.agent_server.pending.put(r2)
+    app._agent_pump()
+    assert app.agent_modal is req and app.agent_queue == [r2]
+
+
+def test_pump_pre_approved_resolves_and_toasts(app, req, audit_priv):
+    from vi_agent.audit import ALLOWED_SESSION
+    req.pre_approved = True
+    app.agent_server.pending.put(req)
+    app._agent_pump()
+    assert app.agent_modal is None
+    assert req.response == {"ok": True, "fields": {"password": "pw"}}
+    assert app.toast_msg == "AI ▸ claude-code ran printenv with db"
+    assert _records(audit_priv)[-1]["decision"] == ALLOWED_SESSION
+
+
+def test_pump_skips_cancelled(app, req):
+    req._resolve({"ok": False, "error": "disconnected"}, cancel=True)
+    app.agent_server.pending.put(req)
+    app._agent_pump()
+    assert app.agent_modal is None and app.agent_queue == []
+
+
+def test_pump_closes_modal_when_request_cancelled(app, req, audit_priv):
+    from vi_agent.audit import TIMEOUT
+    app.agent_server.pending.put(req)
+    app._agent_pump()
+    req._resolve({"ok": False, "error": "timeout"}, cancel=True)
+    app._agent_pump()
+    assert app.agent_modal is None
+    assert [r["decision"] for r in _records(audit_priv)] == [TIMEOUT]
+
+
+def test_pump_countdown_expiry_times_out(app, audit_priv):
+    from vi_agent.audit import TIMEOUT
+    r = _req(created=time.time() - 61)
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    assert app.agent_modal is None
+    assert r.response == {"ok": False, "error": "timeout"}
+    assert [x["decision"] for x in _records(audit_priv)] == [TIMEOUT]
+
+
+def test_pump_rate_limit_notice(app, audit_priv):
+    from vi_agent.audit import RATE_LIMITED
+    app.agent_server.notices.put({"kind": "rate-limited", "client": "bot", "pid": 7,
+                                  "tool": "get_secret", "entry": {"system": "db", "username": "u"}})
+    app._agent_pump()
+    assert app.toast_msg == "AI ▸ bot RATE LIMITED"
+    rec = _records(audit_priv)[-1]
+    assert rec["decision"] == RATE_LIMITED and rec["client"] == "bot"
+
+
+def test_modal_keys(app, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE, ALLOWED_SESSION, DENIED
+    reqs = [_req(), _req(), _req(), _req()]
+    for r in reqs:
+        app.agent_server.pending.put(r)
+    app._agent_pump()
+    assert app._agent_modal_key(ord("x")) is True  # consumed, no decision
+    assert app.agent_modal is reqs[0]
+    app._agent_modal_key(ord("1")); app._agent_pump()
+    app._agent_modal_key(ord("2")); app._agent_pump()
+    app._agent_modal_key(ord("3")); app._agent_pump()
+    app._agent_modal_key(27); app._agent_pump()
+    assert app.agent_modal is None
+    assert [r["decision"] for r in _records(audit_priv)] == [
+        ALLOWED_ONCE, ALLOWED_SESSION, DENIED, DENIED]
+    assert app.agent_server.granted == [reqs[1]]
+
+
+def test_modal_ignores_keys_just_after_it_appears(app, req):
+    app.AGENT_MODAL_ARM = 10
+    app.agent_server.pending.put(req)
+    app._agent_pump()
+    assert app._agent_modal_key(ord("1")) is True  # consumed but ignored
+    assert app.agent_modal is req and req.response is None
+
+
+def test_modal_get_secret_has_no_session_option(vi_home, monkeypatch, audit_priv, req_get_secret):
+    import vault_invaders as vi
+    app = _make_app(vi, vi_home, monkeypatch, [{"system": "db", "username": "u", "password": "pw"}],
+                    cfg={"agent_allow_reveal": True})
+    app.agent_server.pending.put(req_get_secret)
+    app._agent_pump()
+    app._agent_modal_key(ord("2"))
+    assert app.agent_modal is req_get_secret and req_get_secret.response is None
+
+
+def test_get_secret_reveal_off_never_shows_modal(app, req_get_secret, audit_priv):
+    from vi_agent.audit import DENIED
+    app.agent_server.pending.put(req_get_secret)
+    app._agent_pump()
+    assert app.agent_modal is None
+    assert "raw reveal disabled" in req_get_secret.response["error"]
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_stop_listener_drops_modal_and_queue(app, audit_priv):
+    from vi_agent.audit import LOCKED
+    srv = app.agent_server
+    a, b = _req(), _req()
+    srv.pending.put(a); srv.pending.put(b)
+    app._agent_pump()
+    a._resolve({"ok": False, "error": "locked"}, cancel=True)
+    b._resolve({"ok": False, "error": "locked"}, cancel=True)
+    app.stop_agent_listener()
+    assert srv.stopped and app.agent_server is None
+    assert app.agent_modal is None and app.agent_queue == []
+    assert [r["decision"] for r in _records(audit_priv)] == [LOCKED, LOCKED]
+
+
+def test_agent_list_audited(app, audit_priv):
+    from vi_agent.audit import LISTED
+    assert app._agent_list("d") == [{"system": "db", "username": "u", "env": "PROD", "tag": ""}]
+    assert _records(audit_priv)[-1]["decision"] == LISTED
+
+
+# ---- listener lifecycle (real socket) --------------------------------------
+
+def test_listener_starts_only_when_enabled_and_stops(vi_home, monkeypatch, audit_priv):
+    import vault_invaders as vi
+    from vi_agent.paths import socket_path
+    app = _make_app(vi, vi_home, monkeypatch, [{"system": "db", "username": "u", "password": "pw"}])
+    app.agent_server = None
+    app.start_agent_listener()
+    assert app.agent_server is None and not socket_path().exists()
+    vi.save_config({"agent_interactive": True})
+    app.start_agent_listener()
+    try:
+        assert app.agent_server is not None and socket_path().exists()
+    finally:
+        app._secure_cleanup()
+    assert app.agent_server is None and not socket_path().exists()
+
+
+def test_second_listener_toasts_already_running(vi_home, monkeypatch, audit_priv):
+    import vault_invaders as vi
+    entries = [{"system": "db", "username": "u", "password": "pw"}]
+    a = _make_app(vi, vi_home, monkeypatch, entries, cfg={"agent_interactive": True})
+    b = _make_app(vi, vi_home, monkeypatch, entries, cfg={"agent_interactive": True})
+    a.agent_server = b.agent_server = None
+    a.start_agent_listener()
+    try:
+        b.start_agent_listener()
+        assert b.agent_server is None
+        assert b.toast_msg == "AGENT LISTENER ALREADY RUNNING IN ANOTHER WINDOW"
+    finally:
+        a.stop_agent_listener()

@@ -24,6 +24,7 @@ Add to .zshrc:
 import curses
 import json
 import os
+import queue
 import sys
 import time
 import hashlib
@@ -39,12 +40,17 @@ import textwrap
 from pathlib import Path
 
 from vi_agent.bundle import bundle_path
-from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir
+from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir, socket_path
 from vi_agent.tokens import (
     TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
     revoke_token, token_status,
 )
 from vi_agent.audit import generate_keypair, write_public_key
+from vi_agent import audit as agent_audit
+from vi_agent.allowlist import resolve_program
+from vi_agent.entries import AmbiguousEntry, EntryNotFound, find_entry, list_matching
+from vi_agent.ipc import AgentSocketServer, AlreadyRunning
+from vi_agent.runner import ALLOWED_FIELDS
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
@@ -365,6 +371,15 @@ def active_token_rows(state: dict, now: "float | None" = None) -> "list[tuple[st
              r.get("allowed_programs") is None)
             for r in state.get("tokens", []) if token_status(r, now) == "active"]
 
+def _safe_text(text) -> str:
+    """Untrusted text (from an agent) made safe to draw: no control characters."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))
+
+def ellipsize(text: str, width: int) -> str:
+    """Cut text to width columns, marking the cut with an ellipsis."""
+    width = max(1, width)
+    return text if len(text) <= width else text[:width - 1] + "…"
+
 def wrap_fixed(text: str, width: int) -> "list[str]":
     width = max(1, width)
     return [text[i:i + width] for i in range(0, len(text), width)] or [""]
@@ -605,6 +620,12 @@ class VaultApp:
         self.agent_issue = {}            # issue-token form (no secrets)
         self._agent_token_buf = None     # bytearray; only while on agent_token_show
         self._agent_footer_err = ""
+        # Interactive agent listener + approval modal
+        self.agent_server = None         # AgentSocketServer while listening
+        self.agent_queue = []            # AgentRequests waiting for the modal
+        self.agent_modal = None          # AgentRequest shown in the modal
+        self._agent_modal_since = 0.0    # monotonic time the modal appeared
+        self._agent_timeout = AGENT_DEFAULTS["agent_approval_timeout"]
         # Import state
         self.import_buffer = ""
         self.import_error = ""
@@ -689,6 +710,7 @@ class VaultApp:
 
     def _secure_cleanup(self):
         """Zero all sensitive data from memory on lock/quit."""
+        self.stop_agent_listener()  # first: no request may be served past this point
         self._agent_state_cache = None  # holds the audit private key
         self._wipe_agent_token()
         # Zero session key
@@ -1116,6 +1138,54 @@ class VaultApp:
         if cx < bx+bw-2:
             self.s(by+6, cx, "█", curses.color_pair(C_RED)|curses.A_BOLD)
         self.s(by+7, bx+3, "[ESC] Cancel", curses.color_pair(C_DIM))
+
+    # ── Agent approval modal ────────────────────────────────────────
+    def draw_agent_modal(self):
+        m = self.agent_modal
+        if m is None:
+            return
+        h, w = self.scr.getmaxyx()
+        bw = max(20, min(w - 2, 66))
+        tw = bw - 4  # text width inside the borders
+        reveal = m.tool == "get_secret"
+        e = m.entry
+        target = f"{e.get('system', '')} / {e.get('username', '')}"
+        if e.get("env") is not None:
+            target += f"  [{e.get('env')}]"
+        red, green, dim = (curses.color_pair(C_RED), curses.color_pair(C_GREEN),
+                           curses.color_pair(C_DIM))
+        cyan = curses.color_pair(C_CYAN) | curses.A_BOLD
+        lines = [(f"{m.client} (pid {m.pid}) wants:", green)]
+        if reveal:
+            lines.append(("  ⚠ REVEAL RAW SECRET", red | curses.A_BOLD))
+        lines.append((f"  {m.tool}  {target}", red | curses.A_BOLD if reveal else cyan))
+        if not reveal:
+            lines.append((f"  program: {m.program or '?'}", green))
+            lines.append((f"  $ {shlex.join(m.argv or [])}", green))
+        lines.append((f"  fields: {', '.join(m.fields)}", dim))
+        if self.agent_queue:
+            lines.append((f"  +{len(self.agent_queue)} more waiting", dim))
+        lines.append(("", 0))
+        armed = time.monotonic() - self._agent_modal_since >= self.AGENT_MODAL_ARM
+        opts = "[1] Allow once  [3] Deny  [L] Lock" if reveal else \
+               "[1] Allow once  [2] Allow for session  [3] Deny  [L] Lock"
+        lines.append((opts, (curses.color_pair(C_YELLOW) | curses.A_BOLD) if armed else dim))
+        bh = len(lines) + 2
+        bx, by = max(0, w // 2 - bw // 2), max(0, h // 2 - bh // 2)
+        box = red if reveal else curses.color_pair(C_YELLOW)
+        for row in range(by, by + bh):
+            self.s(row, bx, " " * bw, box)
+        title = "═ AGENT REQUEST "
+        self.s(by, bx, "╔" + title + "═" * max(0, bw - 2 - len(title)) + "╗", box | curses.A_BOLD)
+        for i, (text, attr) in enumerate(lines, 1):
+            self.s(by + i, bx, "║", box | curses.A_BOLD)
+            self.s(by + i, bx + 2, ellipsize(_safe_text(text), tw), attr)
+            self.s(by + i, bx + bw - 1, "║", box | curses.A_BOLD)
+        left = max(0, int(m.created + self._agent_timeout - time.time()))
+        cd = f" {left}s "
+        tail = "══════╝"
+        self.s(by + bh - 1, bx, "╚" + "═" * max(0, bw - 1 - len(cd) - len(tail)) + cd + tail,
+               box | curses.A_BOLD)
 
     # ── Notes editor popup ──────────────────────────────────────────
     def draw_notes_editor(self):
@@ -2021,6 +2091,7 @@ class VaultApp:
         if self.mode == "password_gen":
             self.draw_password_gen()
         self.draw_help()
+        self.draw_agent_modal()  # last: above every other mode
         self.scr.refresh()
 
     # ── Input handlers ──────────────────────────────────────────────
@@ -2591,13 +2662,283 @@ class VaultApp:
         self.cfg_mode = "menu"
         self.toast(f"THEME: {self._cfg_theme_choice.upper()}")
 
-    # ── Agent Access actions ───────────────────────────────────────
-    def start_agent_listener(self):
-        """Start the interactive agent socket listener. No-op stub: Task 10 implements it."""
+    # ── Interactive agent listener + approval ──────────────────────
+    AGENT_MODAL_ARM = 0.75  # s: keys typed just as the modal pops up are ignored
+
+    def start_agent_listener(self) -> bool:
+        """Listen for agent requests while unlocked with interactive mode on.
+        Returns True when a listener is running afterwards."""
+        if getattr(self, "agent_server", None) is not None:
+            return True
+        if not getattr(self, "_session_key", None):
+            return False  # locked
+        st = self._agent_cfg()
+        if not agent_flag(st, "agent_interactive"):
+            return False
+        if agent_audit.read_public_key() is None:
+            # Every decision must be audited: make sure the audit keypair exists.
+            try:
+                fresh = not agent_state_path().exists()
+                self.agent_state()
+                if fresh:
+                    self.persist_agent_state()
+            except Exception:
+                pass
+            if agent_audit.read_public_key() is None:
+                self.toast("AUDIT LOG UNAVAILABLE — AGENT LISTENER OFF")
+                return False
+        timeout = _choice(st.get("agent_approval_timeout"), TIMEOUT_CHOICES,
+                          AGENT_DEFAULTS["agent_approval_timeout"])
+        rate = _choice(st.get("agent_rate_limit"), RATE_LIMIT_CHOICES,
+                       AGENT_DEFAULTS["agent_rate_limit"])
+        srv = AgentSocketServer(socket_path(), list_fn=self._agent_list,
+                                approval_timeout=timeout, rate_limit=rate)
+        try:
+            srv.start()
+        except AlreadyRunning:
+            self.toast("AGENT LISTENER ALREADY RUNNING IN ANOTHER WINDOW")
+            return False
+        except Exception as e:
+            self.toast(f"AGENT LISTENER FAILED: {e}"[:60])
+            return False
+        self.agent_server = srv
+        self._agent_timeout = timeout
+        return True
 
     def stop_agent_listener(self):
-        """Stop the interactive agent socket listener. No-op stub: Task 10 implements it."""
+        """Stop listening: delete the socket, drop session grants, answer and
+        forget every request still waiting for the user."""
+        srv = getattr(self, "agent_server", None)
+        self.agent_server = None
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+        modal = getattr(self, "agent_modal", None)
+        left = ([modal] if modal is not None else []) + list(getattr(self, "agent_queue", []))
+        self.agent_modal = None
+        self.agent_queue = []
+        for req in left:
+            req.respond({"ok": False, "error": "locked"})  # no-op if already answered
+            self._agent_audit_dropped(req, toast=False)
 
+    def _agent_list(self, query: str) -> "list[dict]":
+        """list_credentials (listener thread): public fields only, audited."""
+        items = list_matching(list(self._entry_index), query)
+        if not self._agent_audit({"decision": agent_audit.LISTED, "mode": "interactive",
+                                  "query": query, "count": len(items)}):
+            raise RuntimeError("audit log unavailable")  # client gets "internal"
+        return items
+
+    @staticmethod
+    def _agent_audit(record: dict) -> bool:
+        """Append an audit record; False when it was not written."""
+        try:
+            return bool(agent_audit.append(record))
+        except (UnsafePathError, OSError):
+            return False
+
+    @staticmethod
+    def _agent_record(req, decision: str, reason: "str | None" = None) -> dict:
+        e = req.entry
+        rec = {"decision": decision, "mode": "interactive", "client": req.client,
+               "pid": req.pid, "tool": req.tool, "system": e.get("system"),
+               "username": e.get("username"), "env": e.get("env"),
+               "argv": req.argv, "program": req.program, "fields": list(req.fields)}
+        if reason:
+            rec["reason"] = reason
+        return rec
+
+    def _agent_audit_dropped(self, req, toast=True):
+        """Audit a request answered without the user (timeout, lock, disconnect)."""
+        err = (req.response or {}).get("error")
+        if err == "timeout":
+            rec = self._agent_record(req, agent_audit.TIMEOUT)
+        elif err == "locked":
+            rec = self._agent_record(req, agent_audit.LOCKED)
+        else:
+            rec = self._agent_record(req, agent_audit.DENIED, f"cancelled: {err}")
+        if not self._agent_audit(rec) and toast:
+            self.toast("AUDIT LOG UNAVAILABLE")
+
+    def _agent_precheck(self, req, settings: dict) -> "tuple[str, str] | None":
+        """(error for the client, audit reason) when the request can never be
+        allowed, whatever the user decides; None when it may be shown."""
+        if req.tool not in ("run_with_secret", "get_secret"):
+            return "unknown tool", "unknown tool"
+        if req.tool == "get_secret" and not agent_flag(settings, "agent_allow_reveal"):
+            return "raw reveal disabled in Vault Invaders settings", "raw reveal disabled"
+        bad = [f for f in req.fields if f not in ALLOWED_FIELDS]
+        if not req.fields or bad:
+            return f"field not allowed: {', '.join(bad) or '(none)'}", "field not allowed"
+        if req.tool == "get_secret" and len(req.fields) != 1:
+            return "bad request", "bad request"
+        if req.tool == "run_with_secret":
+            if not req.argv or not req.argv[0] or not req.program:
+                return "bad request", "missing command"
+            try:
+                mine = resolve_program(req.argv[0])
+            except (ValueError, OSError):
+                mine = None
+            if mine is None or mine != req.program:  # never trust the client's resolution
+                return "program mismatch", "program mismatch"
+        return None
+
+    def _agent_lookup(self, req) -> "tuple[dict | None, str | None]":
+        """({field: value} for the requested fields, None) or (None, error)."""
+        e = req.entry
+        try:
+            i = find_entry(list(self._entry_index), e["system"], e["username"], e.get("env"))
+        except EntryNotFound:
+            where = f" [{e['env']}]" if e.get("env") is not None else ""
+            return None, f"no entry matches {e['system']}/{e['username']}{where}"
+        except AmbiguousEntry as ex:
+            names = ", ".join(f"{m['system']}/{m['username']} [{m['env']}]" for m in ex.matches)
+            return None, f"several entries match ({names}); pass environment to choose one"
+        entry = self._decrypt_entry(i)
+        try:
+            return {f: str(entry.get(f, "") or "") for f in req.fields}, None
+        finally:
+            entry.clear()
+
+    def resolve_agent_request(self, req, decision: str) -> dict:
+        """The single decision point for an agent request: answers it, grants
+        the session if asked, and writes exactly one audit record (two only if
+        an approval loses a last-moment race to the server's timeout)."""
+        if req.event.is_set():  # already answered (timeout / lock / disconnect)
+            self._agent_audit_dropped(req)
+            return req.response
+        if decision not in (agent_audit.ALLOWED_ONCE, agent_audit.ALLOWED_SESSION):
+            return self._agent_reject(req, "denied", "denied by user")
+        if req.tool == "get_secret":
+            decision = agent_audit.ALLOWED_ONCE  # raw reveal is never granted for a session
+        bad = self._agent_precheck(req, self._agent_cfg())
+        if bad:
+            return self._agent_reject(req, *bad)
+        values, err = self._agent_lookup(req)
+        if err:
+            return self._agent_reject(req, err, "entry lookup failed")
+        # Fail closed: the allow record must be written before any secret leaves.
+        if not self._agent_audit(self._agent_record(req, decision)):
+            self.toast("AUDIT LOG UNAVAILABLE — REQUEST DENIED")
+            resp = {"ok": False, "error": "denied: audit log unavailable"}
+            req.respond(resp)
+            return req.response
+        resp = {"ok": True, "fields": values}
+        req.respond(resp)
+        if req.response is not resp or req.cancelled:
+            # Lost the race to the server's timeout: nothing was sent.
+            self._agent_audit_dropped(req)
+            return req.response
+        if decision == agent_audit.ALLOWED_SESSION and self.agent_server is not None:
+            self.agent_server.grant(req)
+        return resp
+
+    def _agent_reject(self, req, error: str, reason: str) -> dict:
+        resp = {"ok": False, "error": error}
+        req.respond(resp)
+        if req.response is not resp:
+            self._agent_audit_dropped(req)
+        elif not self._agent_audit(self._agent_record(req, agent_audit.DENIED, reason)):
+            self.toast("AUDIT LOG UNAVAILABLE")
+        return req.response
+
+    def _agent_decide(self, req, decision: str) -> None:
+        """resolve_agent_request for the UI: never raises, toasts what ran."""
+        try:
+            resp = self.resolve_agent_request(req, decision)
+        except Exception:
+            req.respond({"ok": False, "error": "internal"})
+            self.toast("AGENT REQUEST FAILED")
+            return
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            client = _safe_text(req.client)[:24]
+            system = _safe_text(req.entry.get("system", ""))[:24]
+            if req.tool == "run_with_secret":
+                prog = _safe_text(os.path.basename(req.program or ""))[:24]
+                self.toast(f"AI ▸ {client} ran {prog} with {system}")
+            else:
+                self.toast(f"AI ▸ {client} read {req.fields[0]} of {system}")
+
+    def _agent_pump(self) -> None:
+        """One main-loop step: drain listener notices and requests, keep the
+        modal in sync. Never touches last_activity."""
+        srv = self.agent_server
+        if srv is None:
+            return
+        while True:
+            try:
+                n = srv.notices.get_nowait()
+            except queue.Empty:
+                break
+            if not isinstance(n, dict) or n.get("kind") != "rate-limited":
+                continue
+            client = str(n.get("client", ""))
+            self.toast(f"AI ▸ {_safe_text(client)[:24]} RATE LIMITED")
+            e = n.get("entry") or {}
+            if not self._agent_audit({"decision": agent_audit.RATE_LIMITED, "mode": "interactive",
+                                      "client": client, "pid": n.get("pid"), "tool": n.get("tool"),
+                                      "system": e.get("system"), "username": e.get("username"),
+                                      "env": e.get("env")}):
+                self.toast("AUDIT LOG UNAVAILABLE")
+        settings = None
+        while True:
+            try:
+                req = srv.pending.get_nowait()
+            except queue.Empty:
+                break
+            if req.event.is_set():  # client gone / timed out before we saw it
+                self._agent_audit_dropped(req)
+                continue
+            if settings is None:
+                settings = self._agent_cfg()
+            bad = self._agent_precheck(req, settings)
+            if bad:
+                self._agent_reject(req, *bad)  # never shown: it could not be allowed
+            elif req.pre_approved:
+                self._agent_decide(req, agent_audit.ALLOWED_SESSION)
+            else:
+                self.agent_queue.append(req)
+        while True:
+            m = self.agent_modal
+            if m is None:
+                if not self.agent_queue:
+                    break
+                self.agent_modal = self.agent_queue.pop(0)
+                self._agent_modal_since = time.monotonic()
+                continue
+            if m.event.is_set():
+                self.agent_modal = None
+                self._agent_audit_dropped(m)
+            elif time.time() >= m.created + self._agent_timeout:
+                self.agent_modal = None
+                m.respond({"ok": False, "error": "timeout"})
+                self._agent_audit_dropped(m)
+            else:
+                break
+
+    def _agent_modal_key(self, key) -> bool:
+        """Keys while the modal is open. Returns True when consumed (always,
+        if a modal is shown: nothing reaches the screen underneath)."""
+        m = self.agent_modal
+        if m is None:
+            return False
+        if time.monotonic() - self._agent_modal_since < self.AGENT_MODAL_ARM:
+            return True
+        if key == ord("1"):
+            decision = agent_audit.ALLOWED_ONCE
+        elif key == ord("2") and m.tool != "get_secret":
+            decision = agent_audit.ALLOWED_SESSION
+        elif key in (ord("3"), 27):
+            decision = agent_audit.DENIED
+        else:
+            return True
+        self.agent_modal = None
+        self._agent_decide(m, decision)
+        return True
+
+    # ── Agent Access actions ───────────────────────────────────────
     def _agent_cfg(self) -> dict:
         return agent_settings(load_config())
 
@@ -2640,7 +2981,8 @@ class VaultApp:
         self.cfg_error = ""
         if key == "agent_interactive":
             if new:
-                self.start_agent_listener()
+                if self.start_agent_listener() is False:
+                    return  # keep the toast saying why it is not listening
             else:
                 self.stop_agent_listener()
         if key == "agent_unattended" and not new:
@@ -3044,6 +3386,10 @@ class VaultApp:
         curses.mouseinterval(0)
 
         while True:
+            try:
+                self._agent_pump()  # agent requests never count as activity
+            except Exception:
+                self.toast("AGENT REQUEST ERROR")
             self.draw()
             try:
                 key = self.scr.getch()
@@ -3056,6 +3402,20 @@ class VaultApp:
             self.last_activity = time.time()
             if key == curses.KEY_RESIZE:
                 h, w = self.scr.getmaxyx(); self.stars = Stars(h, w); continue
+            if self.agent_modal is not None:
+                # The modal owns the keyboard: nothing reaches the screen below.
+                if key == curses.KEY_MOUSE:
+                    try:
+                        curses.getmouse()
+                    except curses.error:
+                        pass
+                if key in (ord("l"), ord("L")):
+                    return "lock"  # pending requests are answered "locked"
+                try:
+                    self._agent_modal_key(key)
+                except Exception:
+                    self.toast("AGENT REQUEST ERROR")
+                continue
 
             result = None
             if key == curses.KEY_MOUSE:
@@ -3313,8 +3673,11 @@ def main(scr):
             return
         app = VaultApp(scr)
         app._init_secure_storage(entries, master_pw)
-        result = app.run()
-        app._secure_cleanup()
+        try:
+            app.start_agent_listener()  # only if interactive mode is on
+            result = app.run()
+        finally:
+            app._secure_cleanup()  # also stops the listener
         if result == "lock":
             continue
         else:
