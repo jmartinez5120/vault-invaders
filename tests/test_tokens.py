@@ -8,7 +8,7 @@ from vi_agent.audit import generate_keypair, read_all, write_public_key
 from vi_agent.bundle import InvalidToken, bundle_path, open_bundle
 from vi_agent.paths import UnsafePathError, audit_log_path, ensure_agent_dir
 from vi_agent.tokens import (
-    IssueError, issue_token, resolve_allowlist, revoke_all, revoke_token, token_status,
+    IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all, revoke_token, token_status,
 )
 
 E = [{"system": "pg", "username": "u", "env": "PROD", "password": "x", "agent_access": True}]
@@ -20,8 +20,6 @@ def test_issue_and_open(vi_home):
     hdr, entries = open_bundle(tok, now=1001.0)
     assert hdr.expires == 1000.0 + 3600 and hdr.policy.allowed_programs[0].endswith("/true")
     rec = st["tokens"][0]; assert rec["entries"] == [{"system": "pg", "username": "u", "env": "PROD"}]
-    # the brief's bare "x" matches key names like "expires"; assert on the real password
-    assert E[0]["password"] == "x" and '"password"' not in json.dumps(st)
 
 
 def test_no_secret_material_in_state(vi_home):
@@ -73,7 +71,7 @@ def test_audit_records(vi_home):
     recs = read_all(priv).records
     assert [r["decision"] for r in recs] == [audit.ISSUED, audit.REVOKED]
     assert all(r["mode"] == "unattended" and r["reason"] == "token 'bot'" for r in recs)
-    assert "x" != tok and tok not in json.dumps(recs) and tok.split("_")[2] not in json.dumps(recs)
+    assert tok not in json.dumps(recs) and tok.split("_")[2] not in json.dumps(recs)
 
 
 def test_revoke_survives_hostile_audit_log(vi_home):
@@ -110,3 +108,32 @@ def test_issue_survives_hostile_audit_log(vi_home):
     with pytest.raises(UnsafePathError):
         issue_token(st, "bot", "1h", E, False, 10, None)
     assert len(st["tokens"]) == 1 and bundle_path(st["tokens"][0]["id"]).exists()
+
+
+def _plant_dir(tid):
+    ensure_agent_dir()
+    bundle_path(tid).unlink()
+    os.mkdir(str(bundle_path(tid)))
+
+
+def test_revoke_undeletable_bundle_marks_and_raises(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    st = {"tokens": []}
+    issue_token(st, "bot", "1h", E, False, 10, None)
+    tid = st["tokens"][0]["id"]
+    _plant_dir(tid)
+    with pytest.raises(RevokeError):
+        revoke_token(st, tid)
+    assert st["tokens"][0]["revoked"] is True
+    rec = read_all(priv).records[-1]
+    assert rec["decision"] == audit.REVOKED and "bundle NOT deleted" in rec["reason"]
+
+
+def test_revoke_all_continues_past_undeletable(vi_home):
+    st = {"tokens": []}
+    issue_token(st, "a", "1h", E, False, 10, None); issue_token(st, "b", "1h", E, False, 10, None)
+    _plant_dir(st["tokens"][0]["id"])
+    with pytest.raises(RevokeError):
+        revoke_all(st)
+    assert all(t["revoked"] for t in st["tokens"])
+    assert not bundle_path(st["tokens"][1]["id"]).exists()

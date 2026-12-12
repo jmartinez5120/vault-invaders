@@ -1,15 +1,20 @@
 """Token registry operations. The registry holds metadata only, never secrets."""
+import os
 import time
 
 from . import audit
 from .allowlist import is_interpreter, resolve_program
-from .bundle import BundleHeader, Policy, delete_bundle, make_token, write_bundle
+from .bundle import BundleHeader, Policy, bundle_path, delete_bundle, make_token, write_bundle
 from .paths import UnsafePathError
 
 TTL_CHOICES = {"1h": 3600, "8h": 28800, "24h": 86400, "7d": 604800, "30d": 2592000}
 
 
 class IssueError(Exception):
+    pass
+
+
+class RevokeError(Exception):
     pass
 
 
@@ -26,12 +31,12 @@ def resolve_allowlist(programs: "list[str]") -> "tuple[list[str], list[str]]":
     return resolved, warnings
 
 
-def _audit(decision: str, token_id: str, name: str) -> "UnsafePathError | None":
+def _audit(decision: str, token_id: str, name: str, note: str = "") -> "UnsafePathError | None":
     """Attempt an audit append; return (not raise) an UnsafePathError so callers
     can finish their real work first."""
     try:
         audit.append({"decision": decision, "token_id": token_id,
-                      "reason": f"token '{name}'", "mode": "unattended"})
+                      "reason": f"token '{name}'{note}", "mode": "unattended"})
     except UnsafePathError as e:
         return e
     return None
@@ -72,15 +77,30 @@ def issue_token(state: dict, name: str, ttl: str, entries: "list[dict]",
     return token
 
 
-def _revoke(state: dict, token_id: str) -> "UnsafePathError | None":
-    delete_bundle(token_id)
+def _revoke(state: dict, token_id: str) -> "Exception | None":
+    """Revoke fully (state + audit) even if deletion or audit fails; return the
+    first error, if any, for the caller to raise."""
+    path = bundle_path(token_id)
+    try:
+        delete_bundle(token_id)
+    except OSError:
+        pass
+    undeleted = os.path.lexists(path)
+    err: "Exception | None" = None
+    if undeleted:
+        err = RevokeError(f"bundle could not be deleted: {path}")
     for rec in state.get("tokens", []):
         if rec["id"] == token_id:
-            if rec["revoked"]:
+            if rec["revoked"] and not undeleted:
                 return None
+            already = rec["revoked"]
             rec["revoked"] = True
-            return _audit(audit.REVOKED, token_id, rec["name"])
-    return None
+            if not already:
+                aerr = _audit(audit.REVOKED, token_id, rec["name"],
+                              " (bundle NOT deleted)" if undeleted else "")
+                err = err or aerr
+            break
+    return err
 
 
 def revoke_token(state: dict, token_id: str) -> None:
@@ -95,8 +115,7 @@ def revoke_all(state: dict) -> int:
         if rec["revoked"]:
             continue
         count += 1
-        err = _revoke(state, rec["id"])
-        first_err = first_err or err
+        first_err = first_err or _revoke(state, rec["id"])
     if first_err:
         raise first_err
     return count
