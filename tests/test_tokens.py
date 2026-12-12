@@ -22,6 +22,23 @@ def test_issue_and_open(vi_home):
     rec = st["tokens"][0]; assert rec["entries"] == [{"system": "pg", "username": "u", "env": "PROD"}]
 
 
+def test_bundle_holds_only_lookup_and_injectable_fields(vi_home):
+    full = dict(E[0], notes="private notes", description="desc", favorite=True,
+                hostname="db.example", port="5432", url="https://x", tag="WORK",
+                custom_key="nope")
+    tok = issue_token({"tokens": []}, "bot", "1h", [full], False, 10, None)
+    _, entries = open_bundle(tok)
+    assert entries == [{"system": "pg", "username": "u", "env": "PROD", "tag": "WORK",
+                        "password": "x", "hostname": "db.example", "port": "5432",
+                        "url": "https://x"}]
+
+
+def test_bundle_omits_missing_fields(vi_home):
+    tok = issue_token({"tokens": []}, "bot", "1h", E, False, 10, None)
+    _, entries = open_bundle(tok)
+    assert entries == [{"system": "pg", "username": "u", "env": "PROD", "password": "x"}]
+
+
 def test_no_secret_material_in_state(vi_home):
     ents = [dict(E[0], password="hunter2-unique")]
     st = {"tokens": []}

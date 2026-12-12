@@ -5,7 +5,13 @@ import time
 from . import audit
 from .allowlist import is_interpreter, resolve_program
 from .bundle import BundleHeader, Policy, bundle_path, delete_bundle, make_token, write_bundle
+from .entries import PUBLIC_KEYS
 from .paths import UnsafePathError
+from .runner import ALLOWED_FIELDS
+
+# A bundle holds per entry only what lookup/list and injection need: never
+# notes, description or any other key.
+BUNDLE_KEYS = tuple(dict.fromkeys(PUBLIC_KEYS + ALLOWED_FIELDS))
 
 TTL_CHOICES = {"1h": 3600, "8h": 28800, "24h": 86400, "7d": 604800, "30d": 2592000}
 
@@ -63,7 +69,7 @@ def issue_token(state: dict, name: str, ttl: str, entries: "list[dict]",
     token, token_id, secret = make_token()
     header = BundleHeader(token_id, name, created, expires,
                           Policy(allow_reveal, rate_limit, allowed))
-    write_bundle(header, entries, secret)
+    write_bundle(header, [{k: e[k] for k in BUNDLE_KEYS if k in e} for e in entries], secret)
     state.setdefault("tokens", []).append({
         "id": token_id, "name": name, "created": created, "expires": expires,
         "entries": [{"system": e.get("system"), "username": e.get("username"),
