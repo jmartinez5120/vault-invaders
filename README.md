@@ -29,6 +29,7 @@ A terminal-based password manager with arcade-style UI and strong encryption.
 - Symlink attack prevention on vault path
 - Password generator built in
 - Import/export support
+- Agent Access (opt-in): AI agents use credentials through a local MCP server, with per-request approval or scoped expiring tokens, plus an encrypted, tamper-evident audit trail
 - Space Invaders themed TUI
 
 ## Requirements
@@ -73,7 +74,7 @@ bash install.sh
 git clone https://github.com/jmartinez5120/vault-invaders.git
 cd vault-invaders
 python3 -m venv .venv
-.venv/bin/pip install cryptography==46.0.6 argon2-cffi==25.1.0
+.venv/bin/pip install cryptography==46.0.6 argon2-cffi==25.1.0 mcp==2.3.0
 .venv/bin/python3 vault_invaders.py
 ```
 
@@ -96,6 +97,189 @@ While editing the password field in the add/edit form:
 
 - **Ctrl+G** - Open password generator
 - **Ctrl+T** - Toggle show/hide the password you're typing
+
+## Agent Access
+
+Vault Invaders can let AI agents (Claude Code, Cursor, Agent SDK apps, anything that speaks
+[MCP](https://modelcontextprotocol.io)) use the credentials you choose, without handing them your
+vault. Agents talk to `vault_agent.py`, a local MCP server that runs over stdio. It opens no
+network port. Access is read-only: no agent tool creates, edits or deletes entries. Everything is
+**off by default**.
+
+By default the model never sees a secret. The main tool runs a command with the secret in its
+environment and returns the output with every occurrence of the secret replaced by `[REDACTED]`.
+
+### The two modes
+
+Open **Config → [8] Agent Access**. Each mode is turned on separately.
+
+| Mode | Who is present | How access is granted |
+|---|---|---|
+| **Interactive** | You, at the keyboard | The vault is unlocked in the TUI. Every request for a secret opens an approval modal: **[1] Allow once**, **[2] Allow for session**, **[3] Deny**, **[L] Lock**. Unanswered requests are denied when the approval timeout runs out. Listing entries needs no approval but is audited. |
+| **Unattended** | Nobody | You issue a token in advance. It reaches only the entries you flagged for agent access, expires, and carries a fixed policy. The TUI does not need to be running. |
+
+Other settings on the same screen:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Allow raw reveal | off | Enables the `get_secret` tool, which returns a value to the model. Interactive reveal requests are shown in red and can only be allowed once. |
+| Rate limit | 10 req/min | Per client connection (interactive) or per token (unattended). Requests over the limit are denied. |
+| Approval timeout | 60 s | An approval modal left unanswered is denied. |
+| Restrict commands | on | New tokens must list the programs they may run. Off: new tokens may run any command; they are marked **UNRESTRICTED** in the token list and in the audit trail. |
+| Default programs | none | Pre-fills the allowed-programs field when you issue a token. |
+
+**Flag the entries.** In the add/edit form, move to **AGENT ACCESS** and press SPACE. Flagged
+entries show an `AI` marker in the list. Only flagged entries can go into a token. In interactive
+mode an agent can ask for any entry, but every request still needs your approval.
+
+**"Allow for session"** covers the same entry, the same agent connection, the same tool and the
+same resolved program until the vault locks. A different program asks again. Each command run
+under a session grant still shows a toast. Agent activity never resets the auto-lock timer.
+
+### Setup with Claude Code
+
+**Interactive.** Turn on *Interactive mode*, keep the vault unlocked, and register the server once:
+
+```bash
+claude mcp add vault-invaders -- /path/to/vault-invaders/.venv/bin/python /path/to/vault-invaders/vault_agent.py
+```
+
+Use the virtualenv's Python (the one `install.sh` created), since it has the `mcp` package.
+
+**Unattended.** Turn on *Unattended mode*, then choose **[ISSUE TOKEN]**:
+
+1. Give the token a name (e.g. `trading-bot`) and an expiry: 1h, 8h, 24h, 7d or 30d.
+2. List the allowed programs, comma-separated (e.g. `psql, aws, /usr/bin/curl`). Each name is
+   resolved to an absolute path when you issue the token. Shells, interpreters and wrappers
+   (`sh`, `bash`, `zsh`, `python*`, `node`, `perl`, `ruby`, `osascript`, `env`, `xargs`, `sudo`,
+   `awk`, `find`, ...) trigger a warning that they can run arbitrary code: press ENTER again to
+   issue anyway.
+3. The token is shown **once**, together with the exact setup command. Press `S` to copy the
+   setup command, or `C` to copy the token. Leaving the screen erases the token from memory.
+
+The setup command has this form:
+
+```bash
+claude mcp add vault-invaders -e VAULT_INVADERS_TOKEN=<token> -- /path/to/vault-invaders/.venv/bin/python /path/to/vault-invaders/vault_agent.py
+```
+
+The token's policy (entries, expiry, allowed programs, raw reveal, rate limit) is frozen into the
+token when it is issued. Changing the settings later does not change tokens already issued.
+
+When the vault is unlocked with interactive mode on, the server uses the interactive path even if
+a token is set. Otherwise it uses the token.
+
+Other MCP clients: run the same command (`<venv>/bin/python <repo>/vault_agent.py`) as a stdio
+server, with `VAULT_INVADERS_TOKEN` in its environment for unattended use.
+
+### Tools
+
+| Tool | What it returns |
+|---|---|
+| `list_credentials(query?)` | system, username, env and tag of the entries the agent can reach. Never secrets. Interactive: all entries. Unattended: the token's entries. |
+| `run_with_secret(system, username, command, env, environment?, timeout?)` | exit code, stdout, stderr, `timed_out`, `truncated`. `command` is an argv list, never a shell string. `env` maps environment variable names to entry fields, e.g. `{"PGPASSWORD": "password"}`; fields: `password`, `username`, `hostname`, `port`, `url`. The secret goes only into the child process's environment, and the output is redacted (plain, base64 and URL-encoded forms). Unattended: the program must be on the token's allowlist. Default timeout 120 s; output is capped at 65,536 characters per stream. |
+| `get_secret(system, username, field, environment?)` | The raw field value, returned to the model. **This tool exists only when raw reveal is on** (in settings, or in the token's policy). The server decides this at startup, so restart the agent session after changing it. |
+
+An entry is identified by `system` + `username` as shown by `list_credentials`. If several entries
+match, the tool returns an error listing them and the agent must pass `environment`.
+
+Redaction catches accidental leaks only. A program on the allowlist can still transform and print
+the secret, which is why the allowlist, not redaction, is the real control.
+
+### The AUDIT tab
+
+Every request, allowed or denied, is written to `~/.vault_invaders/audit.log`. Records hold the
+time, mode, client name, pid, token, tool, entry, command and decision. **Never a secret value.**
+Each record is encrypted to an audit public key whose private half is protected by your master
+password, so the agent processes that append to the log cannot read it. Each line also carries
+the hash of the previous one: the AUDIT tab verifies the chain and warns if the log was tampered
+with, truncated or replaced (`A` acknowledges and starts a new log, archiving the old file).
+
+Open the **🛡 Audit** tab and press ENTER:
+
+- **Events**, newest first, colored by decision. `ENTER` shows the full record. Filters: `a` agent,
+  `d` decision, `m` mode, `/` entry. The agent name is what the client reported about itself, so it
+  is labeled *unverified*.
+- **`t` Tokens**: active, expired and revoked tokens with their entries. `r` revokes a token (its
+  bundle is deleted and agents using it stop working).
+- **`s` Sessions**: current interactive "allow for session" grants. `r` revokes one.
+
+Turning *Unattended mode* off revokes every outstanding token.
+
+### Threat model
+
+**In scope.** An agent that only uses the vault's MCP tools but has been manipulated (prompt
+injection from a web page, file, issue, ...) into asking for credentials or running harmful
+commands with them. Approval, entry scoping, the command allowlist, redaction, rate limits and the
+audit trail all target this case.
+
+**Out of scope, with a mitigation.** An agent that also has its own shell or filesystem access as
+your OS user. It could read the token and bundle directly, edit the config, or truncate the audit
+log. The protections above assume the agent is sandboxed as shown below, or has no shell access.
+Run unattended agents in a sandbox or container. The TUI and the MCP server run as the same user,
+so a fully compromised process running as your user (malware) is out of scope.
+
+**Limitations you should know about:**
+
+- **A token plus its bundle decrypts offline.** Someone holding *both* the token and a copy of its
+  bundle file (`~/.vault_invaders/agents/<id>.bundle`) can decrypt the bundle whatever its expiry.
+  Expiry and revocation stop the honest server, not an attacker who already has both. **If a token
+  leaks, rotate the real credentials it covered.** The Tokens panel of the AUDIT tab lists them.
+- **The token sits in the MCP config and the server's environment.** `claude mcp add` stores it in
+  Claude Code's config (`~/.claude.json`), and it is in the environment of the `vault_agent.py`
+  process, where other processes of the same user can read it (`ps eww <pid>`, or
+  `/proc/<pid>/environ` on Linux). Keep that config file private, deny the agent access to it, and
+  never allowlist `ps`, shells or interpreters for a token.
+- **Restricted vs unrestricted tokens.** A restricted token can only run the programs resolved
+  when it was issued. An unrestricted token (Restrict commands off) can run anything with the
+  secrets in its environment, which in practice means the agent can read them.
+- **Tokens are snapshots.** A token's bundle holds copies of the entries as they were when it was
+  issued. Later edits to those entries (a rotated password, for example) are not seen until you
+  issue a new token.
+- **Interactive mode trusts your approval.** There is no allowlist in interactive mode: you see
+  the resolved program and full command line in the modal and decide.
+
+### Sandbox your agent
+
+Deny the agent direct access to the vault's files. For Claude Code, add this to
+`~/.claude/settings.json` (or the project's `.claude/settings.json`):
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Read(~/.vault_invaders/**)",
+      "Edit(~/.vault_invaders/**)",
+      "Read(~/.vault_invaders.conf)",
+      "Edit(~/.vault_invaders.conf)",
+      "Read(~/.vault_invaders.enc)",
+      "Edit(~/.vault_invaders.enc)",
+      "Read(~/.claude.json)",
+      "Edit(~/.claude.json)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "filesystem": {
+      "denyRead": [
+        "~/.vault_invaders",
+        "~/.vault_invaders.conf",
+        "~/.vault_invaders.enc"
+      ],
+      "denyWrite": [
+        "~/.vault_invaders",
+        "~/.vault_invaders.conf",
+        "~/.vault_invaders.enc"
+      ]
+    }
+  }
+}
+```
+
+`permissions.deny` covers Claude Code's file tools. `sandbox` makes Bash commands run in an
+OS-level sandbox that cannot read or write those paths. The `~/.claude.json` rules keep the agent's
+file tools away from a token stored there. If you moved the vault (Config → Change Vault Location),
+add that path too.
 
 ## License
 
