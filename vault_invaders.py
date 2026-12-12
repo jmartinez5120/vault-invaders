@@ -391,6 +391,66 @@ def wrap_fixed(text: str, width: int) -> "list[str]":
     width = max(1, width)
     return [text[i:i + width] for i in range(0, len(text), width)] or [""]
 
+def fit_wrapped(blocks: "list[tuple[str, str]]", width: int,
+                max_rows: int) -> "tuple[list[str], int]":
+    """Wrap each (prefix, text) block to `width` columns, continuation rows
+    indented under the prefix. Returns (rows, hidden): every row when they all
+    fit in max_rows (hidden == 0); otherwise the first max_rows - 1 rows, one
+    row left for an overflow notice, and hidden = characters of text not shown."""
+    rows, sizes = [], []
+    for prefix, text in blocks:
+        chunks = wrap_fixed(text, width - len(prefix))
+        pad = " " * len(prefix)
+        rows += [(prefix if i == 0 else pad) + c for i, c in enumerate(chunks)]
+        sizes += [len(c) for c in chunks]
+    if len(rows) <= max_rows:
+        return rows, 0
+    keep = max(0, max_rows - 1)
+    return rows[:keep], sum(sizes[keep:])
+
+def agent_command_blocks(m) -> "list[tuple[str, str]]":
+    """The program and argv of a request, made safe to draw."""
+    return [("  program: ", _safe_text(m.program or "?")),
+            ("  $ ", _safe_text(shlex.join(m.argv or [])))]
+
+def agent_modal_layout(m, queued: int, armed: bool, viewed: bool,
+                       h: int, w: int) -> "tuple[int, list[tuple[str, str]], int]":
+    """Approval modal content: (box width, [(text, style)], hidden chars).
+    The command is wrapped over as many rows as the screen allows; when some
+    of it still cannot be shown, hidden > 0 and allowing needs a [V] view."""
+    bw = max(20, min(w - 2, 66))
+    tw = bw - 4  # text width inside the borders
+    reveal = m.tool == "get_secret"
+    e = m.entry
+    target = f"{e.get('system', '')} / {e.get('username', '')}"
+    if e.get("env") is not None:
+        target += f"  [{e.get('env')}]"
+    head = [(f"{m.client} (pid {m.pid}) wants:", "green")]
+    if reveal:
+        head.append(("  ⚠ REVEAL RAW SECRET", "alert"))
+    head.append((f"  {m.tool}  {target}", "alert" if reveal else "cyan"))
+    tail = [(f"  fields: {', '.join(m.fields)}", "dim")]
+    if queued:
+        tail.append((f"  +{queued} more waiting", "dim"))
+    tail.append(("", "plain"))
+    head = [(ellipsize(_safe_text(t), tw), st) for t, st in head]
+    tail = [(ellipsize(_safe_text(t), tw), st) for t, st in tail]
+    cmd, hidden = [], 0
+    if not reveal:
+        room = max(1, h - 2 - len(head) - len(tail) - 1)  # 2 borders, 1 options row
+        rows, hidden = fit_wrapped(agent_command_blocks(m), tw, room)
+        cmd = [(r, "green") for r in rows]
+        if hidden:
+            cmd.append((ellipsize(f"  … +{hidden} more chars — press [V] to view all", tw), "warn"))
+    if reveal:
+        opts = "[1] Allow once  [3] Deny  [L] Lock"
+    elif hidden and not viewed:
+        opts = "[V] View all (needed to allow)  [3] Deny  [L] Lock"
+    else:
+        opts = "[1] Allow once  [2] Allow for session  [3] Deny  [L] Lock"
+    lines = head + cmd + tail + [(ellipsize(opts, tw), "opts" if armed else "dim")]
+    return bw, lines, hidden
+
 # ── Audit view helpers (pure; records come from the decrypted audit log) ──
 # Records are untrusted: anyone holding audit.pub can append a well-formed one,
 # so every field may be any JSON type and is sanitised before it is drawn.
@@ -778,6 +838,9 @@ class VaultApp:
         self.agent_queue = []            # AgentRequests waiting for the modal
         self.agent_modal = None          # AgentRequest shown in the modal
         self._agent_modal_since = 0.0    # monotonic time the modal appeared
+        self._agent_viewed = None        # request whose full command was opened with [V]
+        self._agent_fullview = None      # request shown in the [V] full-command view
+        self._agent_fullview_top = 0
         self._agent_timeout = AGENT_DEFAULTS["agent_approval_timeout"]
         # AUDIT tab (decrypted metadata only; cleared on lock)
         self.audit_view = None
@@ -1299,36 +1362,33 @@ class VaultApp:
         self.s(by+7, bx+3, "[ESC] Cancel", curses.color_pair(C_DIM))
 
     # ── Agent approval modal ────────────────────────────────────────
+    def _agent_screen_size(self) -> "tuple[int, int]":
+        scr = getattr(self, "scr", None)
+        return scr.getmaxyx() if scr is not None else (24, 80)
+
+    def _agent_modal_hidden(self, m) -> int:
+        """Characters of m's command the modal cannot show at this screen size."""
+        h, w = self._agent_screen_size()
+        return agent_modal_layout(m, len(self.agent_queue), True, False, h, w)[2]
+
     def draw_agent_modal(self):
         m = self.agent_modal
         if m is None:
             return
+        if getattr(self, "_agent_fullview", None) is m:
+            self.draw_agent_fullview(m)
+            return
         h, w = self.scr.getmaxyx()
-        bw = max(20, min(w - 2, 66))
-        tw = bw - 4  # text width inside the borders
         reveal = m.tool == "get_secret"
-        e = m.entry
-        target = f"{e.get('system', '')} / {e.get('username', '')}"
-        if e.get("env") is not None:
-            target += f"  [{e.get('env')}]"
+        armed = time.monotonic() - self._agent_modal_since >= self.AGENT_MODAL_ARM
+        viewed = getattr(self, "_agent_viewed", None) is m
+        bw, lines, _ = agent_modal_layout(m, len(self.agent_queue), armed, viewed, h, w)
         red, green, dim = (curses.color_pair(C_RED), curses.color_pair(C_GREEN),
                            curses.color_pair(C_DIM))
-        cyan = curses.color_pair(C_CYAN) | curses.A_BOLD
-        lines = [(f"{m.client} (pid {m.pid}) wants:", green)]
-        if reveal:
-            lines.append(("  ⚠ REVEAL RAW SECRET", red | curses.A_BOLD))
-        lines.append((f"  {m.tool}  {target}", red | curses.A_BOLD if reveal else cyan))
-        if not reveal:
-            lines.append((f"  program: {m.program or '?'}", green))
-            lines.append((f"  $ {shlex.join(m.argv or [])}", green))
-        lines.append((f"  fields: {', '.join(m.fields)}", dim))
-        if self.agent_queue:
-            lines.append((f"  +{len(self.agent_queue)} more waiting", dim))
-        lines.append(("", 0))
-        armed = time.monotonic() - self._agent_modal_since >= self.AGENT_MODAL_ARM
-        opts = "[1] Allow once  [3] Deny  [L] Lock" if reveal else \
-               "[1] Allow once  [2] Allow for session  [3] Deny  [L] Lock"
-        lines.append((opts, (curses.color_pair(C_YELLOW) | curses.A_BOLD) if armed else dim))
+        styles = {"green": green, "alert": red | curses.A_BOLD, "dim": dim, "plain": 0,
+                  "cyan": curses.color_pair(C_CYAN) | curses.A_BOLD,
+                  "warn": curses.color_pair(C_YELLOW) | curses.A_BOLD,
+                  "opts": curses.color_pair(C_YELLOW) | curses.A_BOLD}
         bh = len(lines) + 2
         bx, by = max(0, w // 2 - bw // 2), max(0, h // 2 - bh // 2)
         box = red if reveal else curses.color_pair(C_YELLOW)
@@ -1336,15 +1396,43 @@ class VaultApp:
             self.s(row, bx, " " * bw, box)
         title = "═ AGENT REQUEST "
         self.s(by, bx, "╔" + title + "═" * max(0, bw - 2 - len(title)) + "╗", box | curses.A_BOLD)
-        for i, (text, attr) in enumerate(lines, 1):
+        for i, (text, style) in enumerate(lines, 1):
             self.s(by + i, bx, "║", box | curses.A_BOLD)
-            self.s(by + i, bx + 2, ellipsize(_safe_text(text), tw), attr)
+            self.s(by + i, bx + 2, text, styles[style])
             self.s(by + i, bx + bw - 1, "║", box | curses.A_BOLD)
+        self._draw_agent_countdown(m, by + bh - 1, bx, bw, box)
+
+    def _draw_agent_countdown(self, m, y, bx, bw, box):
         left = max(0, int(m.created + self._agent_timeout - time.time()))
         cd = f" {left}s "
         tail = "══════╝"
-        self.s(by + bh - 1, bx, "╚" + "═" * max(0, bw - 1 - len(cd) - len(tail)) + cd + tail,
+        self.s(y, bx, "╚" + "═" * max(0, bw - 1 - len(cd) - len(tail)) + cd + tail,
                box | curses.A_BOLD)
+
+    def draw_agent_fullview(self, m):
+        """[V] view: the whole command, scrollable; the request stays pending."""
+        h, w = self.scr.getmaxyx()
+        bw, bh = max(20, w - 2), max(5, h - 2)
+        bx, by = max(0, w // 2 - bw // 2), max(0, h // 2 - bh // 2)
+        rows, _ = fit_wrapped(agent_command_blocks(m), bw - 4, 10**9)
+        view = max(1, bh - 4)  # borders, footer, spacer
+        top = max(0, min(self._agent_fullview_top, len(rows) - view))
+        self._agent_fullview_top = top
+        box = curses.color_pair(C_YELLOW)
+        for row in range(by, by + bh):
+            self.s(row, bx, " " * bw, box)
+        title = f"═ FULL COMMAND ({len(rows)} rows) "
+        self.s(by, bx, "╔" + title + "═" * max(0, bw - 2 - len(title)) + "╗", box | curses.A_BOLD)
+        for i in range(1, bh - 1):
+            self.s(by + i, bx, "║", box | curses.A_BOLD)
+            self.s(by + i, bx + bw - 1, "║", box | curses.A_BOLD)
+        for i, text in enumerate(rows[top:top + view]):
+            self.s(by + 1 + i, bx + 2, text, curses.color_pair(C_GREEN))
+        more = f"rows {top + 1}-{min(len(rows), top + view)} of {len(rows)}"
+        foot = f"↑↓/PgUp/PgDn scroll  {more}  [ESC] Back  [3] Deny  [L] Lock"
+        self.s(by + bh - 2, bx + 2, ellipsize(foot, bw - 4),
+               curses.color_pair(C_YELLOW) | curses.A_BOLD)
+        self._draw_agent_countdown(m, by + bh - 1, bx, bw, box)
 
     # ── Notes editor popup ──────────────────────────────────────────
     def draw_notes_editor(self):
@@ -2894,6 +2982,7 @@ class VaultApp:
         left = (([modal] if modal is not None else []) + list(getattr(self, "agent_queue", []))
                 + drained)
         self.agent_modal = None
+        self._agent_fullview = self._agent_viewed = None
         self.agent_queue = []
         for req in left:
             req.respond({"ok": False, "error": "locked"})  # no-op if already answered
@@ -3127,6 +3216,16 @@ class VaultApp:
             return False
         if time.monotonic() - self._agent_modal_since < self.AGENT_MODAL_ARM:
             return True
+        if getattr(self, "_agent_fullview", None) is m:
+            return self._agent_fullview_key(m, key)
+        if key in (ord("v"), ord("V")) and m.tool != "get_secret":
+            self._agent_fullview, self._agent_fullview_top = m, 0
+            self._agent_viewed = m
+            return True
+        if (key in (ord("1"), ord("2")) and getattr(self, "_agent_viewed", None) is not m
+                and self._agent_modal_hidden(m)):
+            self.toast("PRESS [V] TO VIEW THE FULL COMMAND BEFORE ALLOWING")
+            return True
         if key == ord("1"):
             decision = agent_audit.ALLOWED_ONCE
         elif key == ord("2") and m.tool != "get_secret":
@@ -3137,6 +3236,21 @@ class VaultApp:
             return True
         self.agent_modal = None
         self._agent_decide(m, decision)
+        return True
+
+    def _agent_fullview_key(self, m, key) -> bool:
+        """Keys in the [V] full-command view: scroll, go back, or deny."""
+        page = max(1, self._agent_screen_size()[0] - 6)
+        steps = {curses.KEY_UP: -1, ord("k"): -1, curses.KEY_DOWN: 1, ord("j"): 1,
+                 curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
+                 curses.KEY_HOME: -10**9, curses.KEY_END: 10**9}
+        if key in (27, ord("v"), ord("V")):
+            self._agent_fullview = None
+        elif key == ord("3"):
+            self._agent_fullview = self.agent_modal = None
+            self._agent_decide(m, agent_audit.DENIED)
+        elif key in steps:  # draw clamps to the last page
+            self._agent_fullview_top = max(0, min(10**9, self._agent_fullview_top + steps[key]))
         return True
 
     # ── Agent Access actions ───────────────────────────────────────

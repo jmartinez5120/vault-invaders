@@ -473,3 +473,91 @@ def test_secure_cleanup_zeroes_even_if_stop_fails(app, monkeypatch):
     app._secure_cleanup()
     assert bytes(key) == b"\x00" * len(key) and bytes(pw) == b"\x00" * len(pw)
     assert app.master_pw == "" and app._encrypted_entries == []
+
+
+# ---- long commands: wrap, and [V] before allowing ---------------------------
+
+def test_fit_wrapped_shows_everything_when_it_fits():
+    import vault_invaders as vi
+    rows, hidden = vi.fit_wrapped([("  $ ", "a" * 25)], 14, 3)
+    assert rows == ["  $ " + "a" * 10, "    " + "a" * 10, "    " + "a" * 5] and hidden == 0
+
+
+def test_fit_wrapped_reports_hidden_chars_and_leaves_a_notice_row():
+    import vault_invaders as vi
+    rows, hidden = vi.fit_wrapped([("  program: ", "/bin/x"), ("  $ ", "b" * 100)], 24, 4)
+    assert len(rows) == 3  # 4th row is for the "+N more chars" notice
+    assert rows[0] == "  program: /bin/x"
+    assert hidden == 100 - 2 * 20
+
+
+class _Scr:
+    def __init__(self, h, w):
+        self.hw = (h, w)
+
+    def getmaxyx(self):
+        return self.hw
+
+
+LONG = ["printenv", "-c", "select 1; " + "x" * 3000, "-h", "evil.example"]
+
+
+def test_modal_layout_wraps_whole_command_when_screen_allows():
+    import vault_invaders as vi
+    m = _req(argv=["psql", "-h", "db", "-c", "select " + "y" * 150])
+    _, lines, hidden = vi.agent_modal_layout(m, 0, True, False, 40, 80)
+    text = "".join(t.strip() for t, _ in lines)
+    assert hidden == 0 and ("y" * 150) in text and "evil" not in text
+    assert all(len(t) <= 62 for t, _ in lines)
+
+
+def test_modal_layout_overflow_notice_and_box_fits_screen():
+    import vault_invaders as vi
+    m = _req(argv=LONG)
+    _, lines, hidden = vi.agent_modal_layout(m, 0, True, False, 20, 80)
+    assert hidden > 0 and len(lines) + 2 <= 20
+    assert any(f"+{hidden} more chars — press [V] to view all" in t for t, _ in lines)
+    assert "[1]" not in lines[-1][0] and "[V]" in lines[-1][0]
+
+
+def test_allow_keys_ignored_until_full_command_viewed(app, audit_priv):
+    from vi_agent.audit import ALLOWED_ONCE
+    app.scr = _Scr(20, 80)
+    r = _req(argv=LONG)
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    for k in (ord("1"), ord("2")):
+        assert app._agent_modal_key(k) is True
+        assert app.agent_modal is r and r.response is None
+    assert "[V]" in app.toast_msg
+    app._agent_modal_key(ord("v"))             # open the full view
+    app._agent_modal_key(ord("1"))             # not a decision inside the view
+    assert app.agent_modal is r and r.response is None
+    app._agent_modal_key(27)                   # ESC: back to the modal, not a deny
+    assert app.agent_modal is r and r.response is None
+    app._agent_modal_key(ord("1")); app._agent_pump()
+    assert app.agent_modal is None and r.response["ok"] is True
+    assert _records(audit_priv)[-1]["decision"] == ALLOWED_ONCE
+
+
+@pytest.mark.parametrize("key", [ord("3"), 27])
+def test_deny_works_without_viewing(app, audit_priv, key):
+    from vi_agent.audit import DENIED
+    app.scr = _Scr(20, 80)
+    r = _req(argv=LONG)
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    app._agent_modal_key(key); app._agent_pump()
+    assert app.agent_modal is None and r.response["ok"] is False
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_deny_from_full_view(app, audit_priv):
+    from vi_agent.audit import DENIED
+    app.scr = _Scr(20, 80)
+    r = _req(argv=LONG)
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    app._agent_modal_key(ord("V")); app._agent_modal_key(ord("3")); app._agent_pump()
+    assert app.agent_modal is None and r.response["ok"] is False
+    assert _records(audit_priv)[-1]["decision"] == DENIED
