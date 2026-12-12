@@ -72,3 +72,25 @@ def test_delete_never_follows_symlink(vi_home):
     assert delete_bundle(tid) is True
     assert target.read_bytes() == b"PRECIOUS"
     assert not bundle_path(tid).is_symlink() and not bundle_path(tid).exists()
+
+
+def test_delete_fifo_does_not_hang(vi_home):
+    import os, threading
+    from vi_agent.paths import ensure_agent_dir
+    ensure_agent_dir()
+    tid = "0123456789abcdef"
+    os.mkfifo(bundle_path(tid))
+    res = []
+    t = threading.Thread(target=lambda: res.append(delete_bundle(tid)), daemon=True)
+    t.start(); t.join(timeout=5)
+    assert not t.is_alive()
+    assert res == [True] and not bundle_path(tid).exists()
+
+
+def test_delete_refuses_directory(vi_home):
+    from vi_agent.paths import ensure_agent_dir
+    ensure_agent_dir()
+    tid = "0123456789abcdef"
+    bundle_path(tid).mkdir()
+    assert delete_bundle(tid) is False
+    assert bundle_path(tid).is_dir()

@@ -136,14 +136,18 @@ def delete_bundle(token_id: str) -> bool:
         return False
     path = bundle_path(token_id)
     try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return False
     except OSError:
         # Symlink (ELOOP) or otherwise unopenable: remove the path itself only.
+        if path.is_dir() and not path.is_symlink():
+            return False
         try:
             path.unlink()
         except FileNotFoundError:
+            return False
+        except OSError:
             return False
         return True
     try:
