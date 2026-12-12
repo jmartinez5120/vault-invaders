@@ -1,9 +1,14 @@
+import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+
+# Set at import time so importing vault_invaders in any test never computes
+# module-level paths from the real home. The vi_home fixture overrides per test.
+os.environ["VAULT_INVADERS_HOME"] = str(Path(tempfile.mkdtemp(dir="/tmp", prefix="vi")) / "home")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

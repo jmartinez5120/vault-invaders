@@ -36,6 +36,9 @@ import secrets
 import string
 from pathlib import Path
 
+from vi_agent.paths import agent_state_path, ensure_agent_dir
+from vi_agent.audit import generate_keypair, write_public_key
+
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 except ImportError:
@@ -103,9 +106,10 @@ _VI_HOME = os.environ.get("VAULT_INVADERS_HOME")
 if _VI_HOME:
     # Relocated state dir (used by tests so they never touch the real vault).
     _VI_HOME_PATH = Path(_VI_HOME)
-    if not _VI_HOME_PATH.is_symlink():
-        _VI_HOME_PATH.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _VI_HOME_PATH.chmod(0o700)
+    if _VI_HOME_PATH.is_symlink():
+        sys.exit(f"vault_invaders: refusing to use symlinked VAULT_INVADERS_HOME: {_VI_HOME_PATH}")
+    _VI_HOME_PATH.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _VI_HOME_PATH.chmod(0o700)
     CONFIG_PATH = _VI_HOME_PATH / "vault_invaders.conf"
     DEFAULT_VAULT = _VI_HOME_PATH / "vault_invaders.enc"
     LOCKOUT_PATH = _VI_HOME_PATH / "vault_invaders.lock"
@@ -201,6 +205,64 @@ def decrypt_vault(blob: bytes, password: str) -> list:
         # Auto-upgrade to v2 format
         save_vault(entries, password)
         return entries
+
+# ── Agent state (encrypted with the master password) ────────────────────
+def load_agent_state(master_pw: str) -> dict:
+    """Load the encrypted agent state, or return a fresh one if none exists.
+
+    State: {"audit_private_key": b64, "tokens": [...], "audit_head": {...}}.
+    A fresh state generates a new audit keypair and writes the public key
+    (audit.pub). If the state file is missing but audit.pub exists, audit.pub
+    is overwritten: the old audit log becomes unreadable, which is acceptable
+    since it means the state was deleted. If the state file EXISTS but cannot
+    be decrypted (wrong password / corruption) we raise and never regenerate
+    keys, which would orphan the audit log. The fresh state is not written
+    to disk here; callers persist it via save_agent_state.
+    """
+    sp = agent_state_path()
+    if not sp.exists() and not sp.is_symlink():
+        priv, pub = generate_keypair()
+        write_public_key(pub)
+        return {"audit_private_key": base64.b64encode(priv).decode("ascii"),
+                "tokens": [], "audit_head": {"count": 0, "hash": ""}}
+    fd = os.open(str(sp), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        blob = f.read()
+    # Never let decrypt_vault's legacy v1 branch run (it would save_vault()).
+    if base64.b64decode(blob)[0:1] != VAULT_VERSION:
+        raise ValueError("unsupported agent state version")
+    state = decrypt_vault(blob, master_pw)
+    if not isinstance(state, dict):
+        raise ValueError("corrupt agent state")
+    return state
+
+def save_agent_state(state: dict, master_pw: str) -> None:
+    """Atomically write the encrypted agent state (temp file + fsync + replace)."""
+    ensure_agent_dir()
+    sp = agent_state_path()
+    blob = encrypt_vault(state, master_pw)
+    tmp = sp.with_name(f"{sp.name}.{os.urandom(6).hex()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, sp)
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+def toggle_agent_access(form: dict) -> bool:
+    """Flip the agent_access flag in a form dict; returns the new value."""
+    form["agent_access"] = form.get("agent_access") is not True
+    return form["agent_access"]
 
 def save_vault(entries: list, password: str):
     vp = get_vault_path()
@@ -395,7 +457,8 @@ class VaultApp:
         self.show_pw = False
         self.form = {}
         self.form_field = 0
-        self.form_fields = ["system", "username", "password", "hostname", "port", "url", "description", "notes", "env", "tag"]
+        self.form_fields = ["system", "username", "password", "hostname", "port", "url", "description", "notes", "env", "tag", "agent_access"]
+        self._agent_state_cache = None
         # Password generator state
         self.pg_length = 16
         self.pg_upper = True
@@ -445,6 +508,7 @@ class VaultApp:
             "env": e.get("env", "DEV"),
             "favorite": e.get("favorite", False),
             "tag": e.get("tag", ""),
+            "agent_access": e.get("agent_access") is True,
         }
 
     def _init_secure_storage(self, entries, master_pw):
@@ -476,11 +540,7 @@ class VaultApp:
             self._entry_index[idx] = self._make_index(entry)
         else:
             self._encrypted_entries.append(blob)
-            self._entry_index.append({
-                "system": entry.get("system", ""),
-                "username": entry.get("username", ""),
-                "env": entry.get("env", "DEV"),
-            })
+            self._entry_index.append(self._make_index(entry))
 
     def _add_secure_entry(self, entry):
         """Encrypt and add a new entry."""
@@ -507,8 +567,18 @@ class VaultApp:
         entries = load_vault_data(self.master_pw)
         self._init_secure_storage(entries, self.master_pw)
 
+    def agent_state(self) -> dict:
+        """Agent state, loaded lazily (one Argon2 derivation) and cached until lock."""
+        if self._agent_state_cache is None:
+            self._agent_state_cache = load_agent_state(self.master_pw)
+        return self._agent_state_cache
+
+    def persist_agent_state(self) -> None:
+        save_agent_state(self.agent_state(), self.master_pw)
+
     def _secure_cleanup(self):
         """Zero all sensitive data from memory on lock/quit."""
+        self._agent_state_cache = None  # holds the audit private key
         # Zero session key
         if hasattr(self, '_session_key'):
             secure_zero(self._session_key)
@@ -692,6 +762,9 @@ class VaultApp:
             if is_sel:
                 badge_attr |= curses.A_BOLD
             self.s(row, x + w - len(badge) - 1, badge, badge_attr)
+            if e.get("agent_access"):
+                ai_attr = curses.color_pair(C_DIM)
+                self.s(row, x + w - len(badge) - 5, " AI ", ai_attr)
 
     # ── Detail view ─────────────────────────────────────────────────
     def draw_detail(self, y, x, w):
@@ -809,7 +882,7 @@ class VaultApp:
 
         labels = {"system":"SYSTEM NAME *","username":"USERNAME *","password":"PASSWORD *",
                   "hostname":"HOSTNAME","port":"PORT","url":"URL",
-                  "description":"DESCRIPTION","notes":"NOTES","env":"ENVIRONMENT","tag":"TAG"}
+                  "description":"DESCRIPTION","notes":"NOTES","env":"ENVIRONMENT","tag":"TAG","agent_access":"AGENT ACCESS"}
 
         row = y + 5
         for fi, field in enumerate(self.form_fields):
@@ -858,6 +931,14 @@ class VaultApp:
                     # Show custom tag if set
                     if cur_tag and cur_tag not in TAGS:
                         self.s(row, x+4, f" {cur_tag} ", curses.color_pair(C_WHITE) | curses.A_BOLD)
+            elif field == "agent_access":
+                on = self.form.get("agent_access") is True
+                mark = "[x]" if on else "[ ]"
+                self.s(row, x+4, f"{mark} allow AI agents read access",
+                       curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM))
+                self.zone(row, x+4, 1, 34, "toggle_agent_access")
+                if active:
+                    self.s(row, x + w - 16, "SPACE: toggle", curses.color_pair(C_DIM))
             elif field == "notes":
                 val = self.form.get(field, "")
                 preview = val.replace("\n", " ")[:w-20] if val else "(empty)"
@@ -1493,6 +1574,9 @@ class VaultApp:
         # Normalize fields
         entry = {}
         for field in self.form_fields:
+            if field == "agent_access":
+                entry[field] = False  # never enabled by import
+                continue
             entry[field] = str(data.get(field, ""))
         if not entry.get("env") or entry["env"] not in ("DEV","TEST","PROD"):
             entry["env"] = "DEV"
@@ -1515,6 +1599,8 @@ class VaultApp:
             e = self._decrypt_entry(orig_idx)
             export = {}
             for field in self.form_fields:
+                if field == "agent_access":
+                    continue
                 val = e.get(field, "")
                 if val:
                     export[field] = val
@@ -1744,6 +1830,8 @@ class VaultApp:
             except ValueError: ci = 0
             ci = (ci + 1) % len(all_opts)
             self.form["tag"] = all_opts[ci]
+        elif field == "agent_access" and key in (ord(" "), ord("\n"), curses.KEY_LEFT, curses.KEY_RIGHT):
+            toggle_agent_access(self.form)
         elif key == 7 and field == "password":  # Ctrl+G
             self._open_password_gen("form")
         elif key == 20 and field == "password":  # Ctrl+T toggle show/hide
@@ -1768,7 +1856,7 @@ class VaultApp:
                 self.form["tag"] = self.form.get("tag", "")[:-1]
             elif 32 <= key < 127:
                 self.form["tag"] = (self.form.get("tag", "") + chr(key).upper())[:20]
-        elif field not in ("env", "notes", "tag"):
+        elif field not in ("env", "notes", "tag", "agent_access"):
             if key in (127, curses.KEY_BACKSPACE, 8):
                 self.form[field] = self.form.get(field,"")[:-1]
             elif 32 <= key < 127:
@@ -1942,13 +2030,14 @@ class VaultApp:
             self.toast(f"RELOAD FAILED: {e}"[:40])
 
     def _open_add_form(self):
-        self.form = {"system":"","username":"","password":"","hostname":"","port":"","url":"","description":"","notes":"","env":"DEV","tag":""}
+        self.form = {"system":"","username":"","password":"","hostname":"","port":"","url":"","description":"","notes":"","env":"DEV","tag":"","agent_access":False}
         self.form_field = 0; self._edit_idx = None
         self.show_pw = False
         self.mode = "form"; self.tab = 1
 
     def _open_edit_form(self, entry, orig_idx=None):
         self.form = {k: entry.get(k,"") for k in self.form_fields}
+        self.form["agent_access"] = entry.get("agent_access") is True
         self.form_field = 0; self._edit_idx = orig_idx
         self.show_pw = False
         self.mode = "form"
@@ -1956,6 +2045,7 @@ class VaultApp:
     def _open_duplicate_form(self, entry):
         self.form = {k: entry.get(k,"") for k in self.form_fields}
         self.form["notes"] = ""  # notes are never duplicated
+        self.form["agent_access"] = False  # access is never duplicated
         self.form_field = 0; self._edit_idx = None
         self.show_pw = False
         self.mode = "form"; self.tab = 1
@@ -1970,6 +2060,7 @@ class VaultApp:
         if not self.form.get("system") or not self.form.get("username") or not self.form.get("password"):
             self.toast("FILL REQUIRED FIELDS"); return
         entry = dict(self.form)
+        entry["agent_access"] = entry.get("agent_access") is True
         if self._edit_idx is not None:
             self._encrypt_and_store(self._edit_idx, entry)
             self.toast("ENTRY UPDATED")
@@ -2031,11 +2122,28 @@ class VaultApp:
         if new == cur:
             self.cfg_error = "SAME AS CURRENT"; return
         all_entries = self._decrypt_all()
+        # Re-encrypt agent state under the new password BEFORE the vault; on
+        # failure abort with both files still on the old password.
+        state_moved = False
+        if agent_state_path().exists():
+            try:
+                save_agent_state(self.agent_state(), new)
+                state_moved = True
+            except Exception:
+                self.cfg_error = "AGENT STATE RE-ENCRYPT FAILED"; return
+        try:
+            save_vault(all_entries, new)
+        except Exception:
+            if state_moved:
+                try:
+                    save_agent_state(self.agent_state(), cur)
+                except Exception:
+                    pass
+            self.cfg_error = "VAULT SAVE FAILED"; return
         self.master_pw = new
         secure_zero(self._master_pw_buf)
         self._master_pw_buf = bytearray(new.encode("utf-8"))
         secure_mlock(self._master_pw_buf)
-        save_vault(all_entries, self.master_pw)
         self._rebuild_secure_storage()
         self.cfg_mode = "menu"
         self.toast("PASSWORD CHANGED")
@@ -2258,6 +2366,9 @@ class VaultApp:
             self.mode = "list"; self.show_pw = False
         elif action == "form_field":
             self.form_field = data
+        elif action == "toggle_agent_access":
+            toggle_agent_access(self.form)
+            self.form_field = self.form_fields.index("agent_access")
         elif action == "set_env":
             self.form["env"] = data; self.form_field = self.form_fields.index("env")
         elif action == "form_save":
