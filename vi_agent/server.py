@@ -28,6 +28,7 @@ TOKEN_ENV = "VAULT_INVADERS_TOKEN"
 NO_VAULT = ("Vault is locked and no VAULT_INVADERS_TOKEN is set. Unlock Vault Invaders "
             "with interactive agent mode on, or issue a token.")
 AUDIT_DENIED = "audit log unavailable; request denied"
+MAX_TIMEOUT = 600  # s: longer run_with_secret timeouts are clamped to this
 
 
 class AccessDenied(Exception):
@@ -133,6 +134,9 @@ class InteractiveBackend:
         try:
             return check_allowed(argv0, None)
         except NotAllowed as e:
+            # Refused before the TUI sees it, so the TUI cannot audit it.
+            _audit_quiet({"decision": audit.DENIED, "mode": self.mode, "pid": os.getpid(),
+                          **ctx, "reason": str(e)})
             raise AccessDenied(str(e)) from None
 
     def list(self, query: str, ctx: "dict | None" = None) -> "list[dict]":
@@ -225,8 +229,12 @@ class UnattendedBackend:
         try:
             i = find_entry(entries, entry["system"], entry["username"], entry.get("env"))
         except EntryNotFound:
-            raise AccessDenied(f"no matching entry: {entry['system']}/{entry['username']}") from None
+            why = f"no matching entry: {entry['system']}/{entry['username']}"
+            _audit_quiet({**self._base(audit.DENIED, ctx, tid), "reason": why})
+            raise AccessDenied(why) from None
         except AmbiguousEntry as e:
+            _audit_quiet({**self._base(audit.DENIED, ctx, tid),
+                          "reason": f"several entries match ({len(e.matches)})"})
             raise AccessDenied("several entries match; pass environment: "
                                + json.dumps(e.matches)) from None
         # Fail closed: no unlogged access (Rulings C, G). append() silently
@@ -302,6 +310,7 @@ def tool_run_with_secret(client: str, system: str, username: str, command: "list
             raise _bad(f"field not allowed: {field!r} (allowed: {', '.join(ALLOWED_FIELDS)})")
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise _bad("timeout must be a positive integer")
+    timeout = min(timeout, MAX_TIMEOUT)
     fields = sorted(set(env.values()))
 
     backend = choose_backend(client)
@@ -373,8 +382,9 @@ RUN_DESC = (
     "never a shell string. `env` maps environment variable names to entry fields, e.g. "
     "{\"PGPASSWORD\": \"password\"}; allowed fields: " + ", ".join(ALLOWED_FIELDS) + ". "
     "Identify the entry by `system` + `username` as shown by list_credentials; pass "
-    "`environment` if several entries match. Returns exit_code, stdout, stderr, "
-    "timed_out, truncated.")
+    "`environment` if several entries match. `timeout` is in seconds (default "
+    + str(DEFAULT_TIMEOUT) + ", at most " + str(MAX_TIMEOUT) + "; larger values are "
+    "clamped). Returns exit_code, stdout, stderr, timed_out, truncated.")
 GET_DESC = ("Reveal one raw field of a vault entry and return its value to you. "
             "Prefer run_with_secret, which injects secrets into a command's environment "
             "without returning them. Allowed fields: " + ", ".join(ALLOWED_FIELDS) + ".")

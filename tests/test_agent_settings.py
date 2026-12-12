@@ -359,3 +359,61 @@ def test_issue_persist_failure_revokes_returned_token(vi_home, monkeypatch):
     rec = app.agent_state()["tokens"][0]
     assert rec["revoked"] is True and not bundle_path(rec["id"]).exists()
     assert app._agent_token_buf is None
+
+
+# ---- minors: menu digits, token wording, clipboard on lock -------------------
+
+@pytest.mark.parametrize("digit,mode", [("1", "change_pw"), ("7", "theme"), ("8", "agent")])
+def test_config_menu_digit_selects_and_activates(vi_home, monkeypatch, digit, mode):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch)
+    app.mode, app.cfg_mode, app.cfg_cursor = "config", "menu", 0
+    app.handle_config_input(ord(digit))
+    assert app.cfg_cursor == int(digit) - 1 and app.cfg_mode == mode
+
+
+def test_leaving_token_screen_says_cleared_from_screen(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch)
+    app.mode = "config"
+    app._show_agent_token("vit_x_y")
+    app._leave_agent_token()
+    assert app.toast_msg == "token cleared from the screen"
+
+
+class _NoThread:
+    def __init__(self, target=None, daemon=None):
+        pass
+
+    def start(self):  # the delayed clear never runs by itself in this test
+        pass
+
+
+def test_secure_cleanup_runs_pending_clipboard_clear(vi_home, monkeypatch):
+    import types
+    import vault_invaders as vi
+    monkeypatch.setattr(vi, "threading", types.SimpleNamespace(Thread=_NoThread,
+                                                               Lock=__import__("threading").Lock),
+                        raising=False)
+    runs = []
+    monkeypatch.setattr(vi.subprocess, "run", lambda cmd, **kw: runs.append(kw.get("input")))
+    app = _app(vi, vi_home, monkeypatch)
+    vi.clear_clipboard_after(1000)
+    app._secure_cleanup()
+    assert b"" in runs
+
+
+def test_secure_cleanup_survives_clipboard_failure(vi_home, monkeypatch):
+    import types
+    import vault_invaders as vi
+    monkeypatch.setattr(vi, "threading", types.SimpleNamespace(Thread=_NoThread,
+                                                               Lock=__import__("threading").Lock),
+                        raising=False)
+
+    def boom(*a, **k):
+        raise RuntimeError("no clipboard")
+    app = _app(vi, vi_home, monkeypatch)
+    vi.clear_clipboard_after(1000)
+    monkeypatch.setattr(vi.subprocess, "run", boom)
+    app._secure_cleanup()
+    assert app.master_pw == ""

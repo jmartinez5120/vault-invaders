@@ -371,3 +371,49 @@ def test_unattended_missing_field_errors_without_running(token, monkeypatch):
     recs = read_all(token[1]).records
     assert recs[-1]["decision"] == DENIED and recs[-1]["reason"] == "entry has no hostname"
     assert COMPLETED not in [r["decision"] for r in recs]
+
+
+# ---- minors: timeout cap, pre-TUI / lookup denials audited -------------------
+
+def test_timeout_clamped_to_600(token, monkeypatch):
+    seen = []
+    real = server.run_with_secret
+    monkeypatch.setattr(server, "run_with_secret",
+                        lambda argv, env, entry, timeout, **k: seen.append(timeout)
+                        or real(argv, env, entry, 5, **k))
+    tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"}, timeout=100000)
+    assert seen == [600]
+    assert "600" in server.RUN_DESC
+
+
+def test_unattended_unknown_entry_audited_denied(token):
+    with pytest.raises(AccessDenied, match="no matching entry"):
+        tool_run_with_secret("t", "nope", "u", ["printenv"], {"X": "password"})
+    rec = read_all(token[1]).records[-1]
+    assert rec["decision"] == DENIED and "no matching entry" in rec["reason"]
+    assert rec["system"] == "nope" and rec["mode"] == "unattended"
+
+
+def test_unattended_ambiguous_entry_audited_denied(vi_home, monkeypatch):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    two = [dict(E[0]), dict(E[0], env="DEV", password="pw-dev")]
+    monkeypatch.setenv("VAULT_INVADERS_TOKEN",
+                       issue_token({"tokens": []}, "bot", "1h", two, False, 10, ["printenv"]))
+    with pytest.raises(AccessDenied, match="several entries match"):
+        tool_run_with_secret("t", "pg", "u", ["printenv"], {"X": "password"})
+    rec = read_all(priv).records[-1]
+    assert rec["decision"] == DENIED and "several entries match" in rec["reason"]
+
+
+def test_interactive_program_not_found_audited_before_tui(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
+    try:
+        with pytest.raises(AccessDenied, match="program not found"):
+            tool_run_with_secret("t", "pg", "u", ["no-such-prog-vi-xyz"], {"X": "password"})
+        assert srv.pending.empty()
+    finally:
+        srv.stop()
+    rec = read_all(priv).records[-1]
+    assert rec["decision"] == DENIED and rec["mode"] == "interactive"
+    assert rec["reason"] == "program not found: no-such-prog-vi-xyz" and rec["client"] == "t"

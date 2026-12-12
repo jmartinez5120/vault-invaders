@@ -364,3 +364,31 @@ def test_rotation_under_concurrent_appends_loses_nothing(vi_home):
     for ln in old:
         assert json.loads(ln)["prev"] == prev
         prev = hashlib.sha256(ln).hexdigest()
+
+
+def test_read_all_takes_shared_lock(vi_home, monkeypatch):
+    import fcntl
+    from vi_agent import audit as audit_mod
+    _, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": "listed"})
+    calls = []
+    real = fcntl.flock
+    monkeypatch.setattr(audit_mod.fcntl, "flock", lambda fd, op: calls.append(op) or real(fd, op))
+    r = read_all(b"\1" * 32)  # wrong key: only the locking is checked here
+    assert fcntl.LOCK_SH | fcntl.LOCK_NB in calls and fcntl.LOCK_UN in calls
+    assert r.line_count == 0
+
+
+def test_read_all_does_not_block_forever_on_writer_lock(vi_home):
+    import fcntl
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": "listed"})
+    fd = os.open(str(audit_log_path()), os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        t0 = time.monotonic()
+        r = read_all(priv)
+        assert time.monotonic() - t0 < 2.0
+        assert [x["decision"] for x in r.records] == ["listed"]
+    finally:
+        os.close(fd)

@@ -185,6 +185,25 @@ def _not_regular() -> AuditReadResult:
     return AuditReadResult([], 0, "", 0, "log is not a regular file")
 
 
+_READ_LOCK_TRIES = 10
+_READ_LOCK_WAIT = 0.02  # s between tries: at most ~0.2 s, then read unlocked
+
+
+def _lock_shared(fd: int) -> bool:
+    """Try for a shared lock so a concurrent append or rotation is not read
+    half-written; never block for long: give up and read unlocked."""
+    for i in range(_READ_LOCK_TRIES):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if i + 1 < _READ_LOCK_TRIES:
+                time.sleep(_READ_LOCK_WAIT)
+        except OSError:
+            return False
+    return False
+
+
 def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> AuditReadResult:
     try:
         fd = os.open(str(audit_log_path()), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -196,8 +215,13 @@ def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> Aud
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return _not_regular()
-            with os.fdopen(fd, "rb", closefd=False) as f:
-                raw = f.read()
+            locked = _lock_shared(fd)
+            try:
+                with os.fdopen(fd, "rb", closefd=False) as f:
+                    raw = f.read()
+            finally:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             return _not_regular()
         finally:

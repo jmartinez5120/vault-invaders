@@ -32,6 +32,7 @@ import base64
 import subprocess
 import random
 import math
+import threading
 import ctypes
 import secrets
 import shlex
@@ -624,24 +625,44 @@ def copy_to_clipboard(text: str) -> bool:
     except Exception:
         return False
 
+_clip_lock = threading.Lock()
+_clip_pending: set = set()  # delayed clears not yet run
+
+def clear_clipboard_now() -> None:
+    """Empty the clipboard (best effort, never raises)."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["pbcopy"], input=b"", check=True)
+        elif sys.platform.startswith("linux"):
+            for cmd in [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["wl-copy", "--clear"]]:
+                try:
+                    subprocess.run(cmd, input=b"", check=True)
+                    return
+                except FileNotFoundError:
+                    continue
+    except Exception:
+        pass
+
 def clear_clipboard_after(seconds: int = 15):
     """Clear clipboard after a delay (runs in background thread)."""
-    import threading
+    ticket = object()
+    with _clip_lock:
+        _clip_pending.add(ticket)
     def _clear():
         time.sleep(seconds)
-        try:
-            if sys.platform == "darwin":
-                subprocess.run(["pbcopy"], input=b"", check=True)
-            elif sys.platform.startswith("linux"):
-                for cmd in [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["wl-copy", "--clear"]]:
-                    try:
-                        subprocess.run(cmd, input=b"", check=True)
-                        return
-                    except FileNotFoundError:
-                        continue
-        except Exception:
-            pass
+        clear_clipboard_now()
+        with _clip_lock:
+            _clip_pending.discard(ticket)
     threading.Thread(target=_clear, daemon=True).start()
+
+def clear_pending_clipboard() -> bool:
+    """Run any pending delayed clear now (lock/quit). True if one was pending."""
+    with _clip_lock:
+        pending = bool(_clip_pending)
+        _clip_pending.clear()
+    if pending:
+        clear_clipboard_now()
+    return pending
 
 def read_from_clipboard() -> str:
     try:
@@ -935,6 +956,10 @@ class VaultApp:
         self._agent_state_cache = None  # holds the audit private key
         self.audit_view = None          # decrypted audit records
         self._wipe_agent_token()
+        try:  # never leave a copied password or token behind on lock/quit
+            clear_pending_clipboard()
+        except Exception:
+            pass
         # Zero session key
         if hasattr(self, '_session_key'):
             secure_zero(self._session_key)
@@ -2105,7 +2130,7 @@ class VaultApp:
         token = buf.decode("ascii")
         self.s(row, x+2, "TOKEN ISSUED", curses.color_pair(C_YELLOW)|curses.A_BOLD)
         row += 1
-        self.s(row, x+4, "Shown once: it is erased from memory when you leave this screen."[:w-8],
+        self.s(row, x+4, "Shown once: it is cleared from the screen when you leave."[:w-8],
                curses.color_pair(C_RED)|curses.A_BOLD)
         row += 2
         for ln in wrap_fixed(token, w-6):  # one line on an 80-col box
@@ -2545,7 +2570,9 @@ class VaultApp:
                 self.cfg_cursor = max(0, self.cfg_cursor-1)
             elif key == curses.KEY_DOWN:
                 self.cfg_cursor = min(7, self.cfg_cursor+1)
-            elif key == ord("\n"):
+            elif key == ord("\n") or ord("1") <= key <= ord("8"):
+                if key != ord("\n"):  # a digit selects its item, then activates it
+                    self.cfg_cursor = key - ord("1")
                 [self._open_change_pw, self._open_change_path, self._open_export, self._open_import_file, self._open_erase_all, self._open_auto_lock, self._open_theme, self._open_agent][self.cfg_cursor]()
             elif key == 27:
                 self.mode = "tabs"
@@ -3444,7 +3471,7 @@ class VaultApp:
         self._wipe_agent_token()
         self.cfg_mode = "agent"
         self.cfg_error = ""
-        self.toast("TOKEN ERASED FROM MEMORY")
+        self.toast("token cleared from the screen")
 
     def _enforce_token_screen(self):
         """The token lives only while its screen is showing: wipe it on any exit."""
