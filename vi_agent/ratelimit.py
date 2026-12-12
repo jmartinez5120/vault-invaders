@@ -1,0 +1,23 @@
+"""Per-key sliding-window rate limiter (60-second window)."""
+import time
+from collections import deque
+from typing import Callable
+
+WINDOW = 60.0
+
+
+class RateLimiter:
+    def __init__(self, limit_per_min: int, clock: Callable[[], float] = time.monotonic):
+        self.limit = limit_per_min
+        self.clock = clock
+        self._hits: "dict[str, deque[float]]" = {}
+
+    def allow(self, key: str) -> bool:
+        now = self.clock()
+        hits = self._hits.setdefault(key, deque())
+        while hits and now - hits[0] >= WINDOW:
+            hits.popleft()
+        if len(hits) >= self.limit:
+            return False
+        hits.append(now)
+        return True
