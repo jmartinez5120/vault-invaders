@@ -15,13 +15,14 @@ from collections.abc import Mapping
 from dataclasses import asdict
 
 from . import audit
+from .audit import read_public_key
 from .allowlist import NotAllowed, check_allowed
 from .bundle import BundleExpired, InvalidToken, delete_bundle, open_bundle, parse_token
 from .entries import AmbiguousEntry, EntryNotFound, find_entry, list_matching, public_view
 from .ipc import connect, recv_msg, send_msg
 from .paths import UnsafePathError, config_path, socket_path
 from .ratelimit import RateLimiter
-from .runner import _ENV_NAME, ALLOWED_FIELDS, DEFAULT_TIMEOUT, run_with_secret
+from .runner import _ENV_NAME, ALLOWED_FIELDS, DEFAULT_TIMEOUT, VAULT_ENV_PREFIX, run_with_secret
 
 TOKEN_ENV = "VAULT_INVADERS_TOKEN"
 NO_VAULT = ("Vault is locked and no VAULT_INVADERS_TOKEN is set. Unlock Vault Invaders "
@@ -220,9 +221,14 @@ class UnattendedBackend:
         except AmbiguousEntry as e:
             raise AccessDenied("several entries match; pass environment: "
                                + json.dumps(e.matches)) from None
-        try:  # fail closed: no unlogged access (Ruling C)
-            audit.append(self._base(audit.ALLOWED_ONCE, ctx, tid))
-        except UnsafePathError:
+        # Fail closed: no unlogged access (Rulings C, G). append() silently
+        # skips when the public key is missing, so check for it explicitly.
+        pub = read_public_key()
+        if pub is None:
+            raise AccessDenied(AUDIT_DENIED)
+        try:
+            audit.append(self._base(audit.ALLOWED_ONCE, ctx, tid), pub)
+        except (UnsafePathError, OSError):
             raise AccessDenied(AUDIT_DENIED) from None
         found = entries[i]
         return {f: str(found.get(f) or "") for f in fields}
@@ -281,7 +287,8 @@ def tool_run_with_secret(client: str, system: str, username: str, command: "list
     if not isinstance(env, dict) or not env:
         raise _bad("env must map environment variable names to entry fields")
     for name, field in env.items():
-        if not isinstance(name, str) or not _ENV_NAME.match(name):
+        if (not isinstance(name, str) or not _ENV_NAME.match(name)
+                or name.startswith(VAULT_ENV_PREFIX)):
             raise _bad(f"invalid environment variable name: {name!r}")
         if field not in ALLOWED_FIELDS:
             raise _bad(f"field not allowed: {field!r} (allowed: {', '.join(ALLOWED_FIELDS)})")
@@ -295,7 +302,9 @@ def tool_run_with_secret(client: str, system: str, username: str, command: "list
     ctx["program"] = program
     values = backend.fetch(ref, fields, "run_with_secret", list(command), program, ctx)
     try:
-        result = run_with_secret([program] + command[1:], env, values, timeout)
+        token = os.environ.get(TOKEN_ENV)  # second layer: never echo the token
+        result = run_with_secret([program] + command[1:], env, values, timeout,
+                                 extra_redact=[token] if token else [])
     except ValueError as e:
         raise _bad(str(e)) from None
     except OSError:
@@ -306,8 +315,8 @@ def tool_run_with_secret(client: str, system: str, username: str, command: "list
     try:
         audit.append({"decision": audit.COMPLETED, "mode": backend.mode, "pid": os.getpid(),
                 **ctx, "exit_code": result.exit_code, "timed_out": result.timed_out})
-    except UnsafePathError:
-        out["audit"] = "failed"
+    except (UnsafePathError, OSError):
+        out["audit"] = "failed"  # the command already ran: report, never crash
     return out
 
 

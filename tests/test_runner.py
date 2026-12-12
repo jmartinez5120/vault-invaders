@@ -72,3 +72,22 @@ def test_timeout_kills_grandchildren(tmp_path):
         time.sleep(0.1)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_vault_env_not_inherited_by_child(monkeypatch):
+    monkeypatch.setenv("VAULT_INVADERS_TOKEN", "vit_leak_token_value")
+    monkeypatch.setenv("VAULT_INVADERS_HOME", "/tmp/leak-home")
+    r = run_with_secret(["/usr/bin/printenv"], {"PGPASSWORD": "password"}, ENTRY)
+    assert r.exit_code == 0 and "PGPASSWORD=" in r.stdout
+    assert "VAULT_INVADERS_" not in r.stdout and "vit_leak" not in r.stdout
+
+
+def test_injected_name_may_not_use_vault_prefix():
+    with pytest.raises(ValueError):
+        run_with_secret(["/usr/bin/true"], {"VAULT_INVADERS_TOKEN": "password"}, ENTRY)
+
+
+def test_extra_redact():
+    r = run_with_secret(["/bin/sh", "-c", "echo extra-value-123"], {"X": "password"}, ENTRY,
+                        extra_redact=["extra-value-123"])
+    assert "extra-value-123" not in r.stdout and "[REDACTED]" in r.stdout

@@ -283,3 +283,81 @@ def test_interactive_connection_lost(vi_home, monkeypatch):
             tool_run_with_secret("t", "pg", "u", ["true"], {"X": "password"})
     finally:
         t.join(5); lst.close()
+
+
+# ---- fix round 1 --------------------------------------------------------------
+
+def test_unattended_token_not_leaked_to_child(token):
+    r = tool_run_with_secret("t", "pg", "u", ["printenv", "VAULT_INVADERS_TOKEN"], {"X": "password"})
+    assert token[0] not in r["stdout"] + r["stderr"]
+    assert "vit_" not in r["stdout"]
+
+
+def test_token_redacted_even_if_child_obtains_it(monkeypatch):
+    # second layer: even if a child gets the token some other way (here: a
+    # file it reads), the token string is redacted from the output
+    tok, _ = _issue(monkeypatch, programs=["cat"])
+    path = audit_log_path().parent / "tok.txt"
+    path.write_text(tok)
+    r = tool_run_with_secret("t", "pg", "u", ["cat", str(path)], {"X": "password"})
+    assert tok not in r["stdout"] and "[REDACTED]" in r["stdout"]
+
+
+def test_interactive_token_not_leaked_to_child(vi_home, monkeypatch):
+    monkeypatch.setenv("VAULT_INVADERS_TOKEN", "vit_0123456789abcdef_SECRETSECRETSECRET")
+    ensure_agent_dir()
+    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    try:
+        _answer(srv, {"ok": True, "fields": {"password": "pw-123"}})
+        r = tool_run_with_secret("t", "pg", "u", ["printenv"], {"X": "password"})
+        assert r["exit_code"] == 0 and "SECRETSECRET" not in r["stdout"]
+        assert "VAULT_INVADERS_" not in r["stdout"]
+    finally:
+        srv.stop()
+
+
+def test_vault_prefixed_env_name_rejected_before_backend(vi_home, monkeypatch):
+    monkeypatch.delenv("VAULT_INVADERS_TOKEN", raising=False)
+    with pytest.raises(AccessDenied, match="bad request"):
+        tool_run_with_secret("t", "pg", "u", ["printenv"], {"VAULT_INVADERS_X": "password"})
+
+
+def test_post_run_audit_oserror_still_returns_result(token, monkeypatch):
+    real = server.audit.append
+
+    def flaky(rec, *a, **k):
+        if rec.get("decision") == COMPLETED:
+            raise OSError(28, "No space left on device")
+        return real(rec, *a, **k)
+    monkeypatch.setattr(server.audit, "append", flaky)
+    r = tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+    assert r["exit_code"] == 0 and r["audit"] == "failed"
+
+
+def test_pre_run_audit_oserror_denies(token, monkeypatch):
+    def boom(rec, *a, **k):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(server.audit, "append", boom)
+    ran = []
+    monkeypatch.setattr(server, "run_with_secret", lambda *a, **k: ran.append(a))
+    with pytest.raises(AccessDenied, match="audit log unavailable; request denied"):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+    assert ran == []
+
+
+def test_unattended_missing_audit_key_denies(token, monkeypatch):
+    from vi_agent.paths import audit_pub_path
+    audit_pub_path().unlink()
+    ran = []
+    monkeypatch.setattr(server, "run_with_secret", lambda *a, **k: ran.append(a))
+    with pytest.raises(AccessDenied, match="audit log unavailable; request denied"):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+    assert ran == []
+
+
+def test_unattended_missing_audit_key_denies_reveal(monkeypatch):
+    from vi_agent.paths import audit_pub_path
+    _issue(monkeypatch, allow_reveal=True)
+    audit_pub_path().unlink()
+    with pytest.raises(AccessDenied, match="audit log unavailable; request denied"):
+        tool_get_secret("t", "pg", "u", "password")

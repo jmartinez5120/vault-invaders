@@ -13,6 +13,7 @@ MAX_OUTPUT = 65536
 DEFAULT_TIMEOUT = 120
 TRUNCATION_MARKER = "\n[OUTPUT TRUNCATED]"
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+VAULT_ENV_PREFIX = "VAULT_INVADERS_"  # never passed to, or settable for, a child
 
 
 @dataclass
@@ -81,11 +82,11 @@ def _decode(data: bytes) -> str:
 
 
 def run_with_secret(resolved_argv: list[str], env_map: dict[str, str], entry: dict,
-                    timeout: int = DEFAULT_TIMEOUT) -> RunResult:
+                    timeout: int = DEFAULT_TIMEOUT, extra_redact: "list[str]" = ()) -> RunResult:
     injected = {}
-    secrets = []
+    secrets = [s for s in extra_redact if s]
     for name, field in env_map.items():
-        if not _ENV_NAME.match(name):
+        if not _ENV_NAME.match(name) or name.startswith(VAULT_ENV_PREFIX):
             raise ValueError(f"invalid environment variable name: {name}")
         if field not in ALLOWED_FIELDS:
             raise ValueError(f"field not allowed: {field}")
@@ -96,7 +97,9 @@ def run_with_secret(resolved_argv: list[str], env_map: dict[str, str], entry: di
         injected[name] = value
         if field == "password" or len(value) >= MIN_REDACT_LEN:
             secrets.append(value)
-    env = {**os.environ, **injected}
+    # The vault's own settings (notably VAULT_INVADERS_TOKEN) must never reach a child.
+    base = {k: v for k, v in os.environ.items() if not k.startswith(VAULT_ENV_PREFIX)}
+    env = {**base, **injected}
 
     proc = subprocess.Popen(resolved_argv, shell=False, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
