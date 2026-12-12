@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import struct
 import time
 from dataclasses import asdict, dataclass
@@ -135,12 +136,22 @@ def delete_bundle(token_id: str) -> bool:
         return False
     path = bundle_path(token_id)
     try:
-        size = path.stat().st_size
-        with open(path, "r+b") as f:
-            f.write(b"\0" * size)
-            f.flush()
-            os.fsync(f.fileno())
+        fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return False
+    except OSError:
+        # Symlink (ELOOP) or otherwise unopenable: remove the path itself only.
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            os.write(fd, b"\0" * st.st_size)
+            os.fsync(fd)
+    finally:
+        os.close(fd)
     path.unlink()
     return True

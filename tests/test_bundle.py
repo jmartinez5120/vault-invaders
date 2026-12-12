@@ -60,3 +60,15 @@ def test_parse_token_validation(vi_home):
     for bad in (f"vit_{tid}_{b32[:-8]}", "vit_../../etc_" + b32,
                 f"vit_{tid.upper()}_{b32}", "", "vit_"):
         with pytest.raises(InvalidToken): parse_token(bad)
+
+
+def test_delete_never_follows_symlink(vi_home):
+    from vi_agent.paths import ensure_agent_dir
+    ensure_agent_dir()
+    target = vi_home / "precious"
+    target.write_bytes(b"PRECIOUS")
+    tid = "0123456789abcdef"
+    bundle_path(tid).symlink_to(target)
+    assert delete_bundle(tid) is True
+    assert target.read_bytes() == b"PRECIOUS"
+    assert not bundle_path(tid).is_symlink() and not bundle_path(tid).exists()
