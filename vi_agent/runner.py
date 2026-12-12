@@ -2,7 +2,9 @@
 import base64
 import os
 import re
+import signal
 import subprocess
+import threading
 import urllib.parse
 from dataclasses import dataclass
 
@@ -23,6 +25,8 @@ class RunResult:
 
 
 def redact(text: str, secrets: list[str]) -> str:
+    """Single pass: find every form of every secret in the ORIGINAL text, merge
+    overlapping/adjacent spans, and emit one marker per merged span."""
     forms = set()
     for s in secrets:
         if not s:
@@ -34,47 +38,95 @@ def redact(text: str, secrets: list[str]) -> str:
             base64.urlsafe_b64encode(raw).decode(),
             urllib.parse.quote(s, safe=""),
         })
-    for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, "[REDACTED]")
-    return text
+    spans = []
+    for form in forms:
+        i = text.find(form)
+        while i != -1:
+            spans.append((i, i + len(form)))
+            i = text.find(form, i + 1)
+    if not spans:
+        return text
+    spans.sort()
+    out, pos = [], 0
+    cur_start, cur_end = spans[0]
+    for start, end in spans[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+            continue
+        out.append(text[pos:cur_start]); out.append("[REDACTED]")
+        pos, (cur_start, cur_end) = cur_end, (start, end)
+    out.append(text[pos:cur_start]); out.append("[REDACTED]")
+    out.append(text[cur_end:])
+    return "".join(out)
 
 
-def _decode(data: bytes | str | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, str):
-        return data
+MIN_REDACT_LEN = 8  # non-password fields shorter than this are not treated as secrets
+READ_CAP = MAX_OUTPUT * 4  # bytes kept per stream; the rest is discarded
+
+
+def _read_capped(pipe, sink: list) -> None:
+    kept = 0
+    while True:
+        chunk = pipe.read(65536)
+        if not chunk:
+            break
+        if kept < READ_CAP:
+            chunk = chunk[:READ_CAP - kept]
+            sink.append(chunk)
+            kept += len(chunk)
+
+
+def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
 def run_with_secret(resolved_argv: list[str], env_map: dict[str, str], entry: dict,
                     timeout: int = DEFAULT_TIMEOUT) -> RunResult:
     injected = {}
+    secrets = []
     for name, field in env_map.items():
         if not _ENV_NAME.match(name):
             raise ValueError(f"invalid environment variable name: {name}")
         if field not in ALLOWED_FIELDS:
             raise ValueError(f"field not allowed: {field}")
         value = entry.get(field)
-        if value is not None and str(value) != "":
-            injected[name] = str(value)
+        if value is None or str(value) == "":
+            continue
+        value = str(value)
+        injected[name] = value
+        if field == "password" or len(value) >= MIN_REDACT_LEN:
+            secrets.append(value)
     env = {**os.environ, **injected}
-    secrets = list(injected.values())
 
+    proc = subprocess.Popen(resolved_argv, shell=False, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=env, start_new_session=True)
+    bufs: list[list] = [[], []]
+    threads = [threading.Thread(target=_read_capped, args=(p, b), daemon=True)
+               for p, b in ((proc.stdout, bufs[0]), (proc.stderr, bufs[1]))]
+    for t in threads:
+        t.start()
     timed_out = False
     exit_code: int | None
     try:
-        proc = subprocess.run(resolved_argv, shell=False, stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=timeout, env=env)
-        exit_code, out, err = proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as e:  # subprocess.run already killed the child
-        timed_out, exit_code, out, err = True, None, e.stdout, e.stderr
+        exit_code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out, exit_code = True, None
+    finally:
+        try:  # kill the whole process group, including leftover grandchildren
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait()
+    for t in threads:
+        t.join(timeout=5)
+    proc.stdout.close(); proc.stderr.close()
 
     truncated = False
     streams = []
-    for raw in (out, err):
+    for buf in bufs:
         # Redact before truncating so a secret cut at the boundary cannot leak a prefix.
-        text = redact(_decode(raw), secrets)
+        text = redact(_decode(b"".join(buf)), secrets)
         if len(text) > MAX_OUTPUT:
             text = text[:MAX_OUTPUT] + TRUNCATION_MARKER
             truncated = True

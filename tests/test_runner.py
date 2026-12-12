@@ -35,3 +35,40 @@ def test_run_timeout_kills():
 def test_run_truncates_output():
     r = run_with_secret(["/bin/sh", "-c", "head -c 200000 /dev/zero | tr '\\0' a"], {}, ENTRY)
     assert r.truncated and r.stdout.endswith(TRUNCATION_MARKER) and len(r.stdout) <= MAX_OUTPUT + len(TRUNCATION_MARKER)
+
+
+def test_redact_short_secret_inside_text_is_single_pass():
+    out = redact("pw=s3cr3tLONG user=E", ["s3cr3tLONG", "E"])
+    assert out == "pw=[REDACTED] user=[REDACTED]"
+
+
+def test_redact_overlapping_secrets_merge():
+    assert redact("abcdefgh", ["abcdef", "cdefgh"]) == "[REDACTED]"
+
+
+def test_redact_marker_not_rescanned():
+    assert redact("xx secret yy", ["secret", "RED", "[", "ACT"]) == "xx [REDACTED] yy"
+
+
+def test_only_password_and_long_fields_redacted():
+    entry = {"password": "pw", "port": "5432", "hostname": "db.internal.example"}
+    r = run_with_secret(["/bin/sh", "-c", 'echo "$P $PW $H"'],
+                        {"P": "port", "PW": "password", "H": "hostname"}, entry)
+    assert r.stdout.strip() == "5432 [REDACTED] [REDACTED]"
+
+
+def test_timeout_kills_grandchildren(tmp_path):
+    import os, time
+    pidfile = tmp_path / "pid"
+    script = f"(sleep 30 & echo $! > {pidfile}; wait) & sleep 30"
+    r = run_with_secret(["/bin/sh", "-c", script], {"X": "password"}, ENTRY, timeout=1)
+    assert r.timed_out
+    pid = int(pidfile.read_text())
+    for _ in range(20):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
