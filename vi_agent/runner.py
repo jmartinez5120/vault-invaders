@@ -92,13 +92,16 @@ def run_with_secret(resolved_argv: list[str], env_map: dict[str, str], entry: di
             raise ValueError(f"field not allowed: {field}")
         value = entry.get(field)
         if value is None or str(value) == "":
-            continue
+            # Never let an inherited variable stand in for a missing vault field.
+            raise ValueError(f"entry has no {field}")
         value = str(value)
         injected[name] = value
         if field == "password" or len(value) >= MIN_REDACT_LEN:
             secrets.append(value)
     # The vault's own settings (notably VAULT_INVADERS_TOKEN) must never reach a child.
     base = {k: v for k, v in os.environ.items() if not k.startswith(VAULT_ENV_PREFIX)}
+    for name in env_map:
+        base.pop(name, None)
     env = {**base, **injected}
 
     proc = subprocess.Popen(resolved_argv, shell=False, stdin=subprocess.DEVNULL,

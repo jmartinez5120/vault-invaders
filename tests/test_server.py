@@ -362,3 +362,12 @@ def test_unattended_missing_audit_key_denies_reveal(monkeypatch):
     audit_pub_path().unlink()
     with pytest.raises(AccessDenied, match="audit log unavailable; request denied"):
         tool_get_secret("t", "pg", "u", "password")
+
+
+def test_unattended_missing_field_errors_without_running(token, monkeypatch):
+    monkeypatch.setenv("PGHOST", "inherited-host")  # E has no hostname
+    with pytest.raises(AccessDenied, match="entry has no hostname"):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "PGHOST"], {"PGHOST": "hostname"})
+    recs = read_all(token[1]).records
+    assert recs[-1]["decision"] == DENIED and recs[-1]["reason"] == "entry has no hostname"
+    assert COMPLETED not in [r["decision"] for r in recs]

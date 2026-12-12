@@ -314,6 +314,8 @@ def tool_run_with_secret(client: str, system: str, username: str, command: "list
         result = run_with_secret([program] + command[1:], env, values, timeout,
                                  extra_redact=[token] if token else [])
     except ValueError as e:
+        _audit_quiet({"decision": audit.DENIED, "mode": backend.mode, "pid": os.getpid(),
+                      **ctx, "reason": str(e)})
         raise _bad(str(e)) from None
     except OSError:
         raise AccessDenied(f"failed to start program: {command[0]}") from None

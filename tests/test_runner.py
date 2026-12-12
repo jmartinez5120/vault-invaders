@@ -91,3 +91,23 @@ def test_extra_redact():
     r = run_with_secret(["/bin/sh", "-c", "echo extra-value-123"], {"X": "password"}, ENTRY,
                         extra_redact=["extra-value-123"])
     assert "extra-value-123" not in r.stdout and "[REDACTED]" in r.stdout
+
+
+def test_missing_field_errors_even_if_inherited(monkeypatch, tmp_path):
+    monkeypatch.setenv("PGPASSWORD", "inherited-parent-value")
+    marker = tmp_path / "ran"
+    with pytest.raises(ValueError, match="entry has no password"):
+        run_with_secret(["/usr/bin/touch", str(marker)], {"PGPASSWORD": "password"},
+                        {"username": "admin"})
+    assert not marker.exists()
+
+
+def test_empty_field_errors():
+    with pytest.raises(ValueError, match="entry has no hostname"):
+        run_with_secret(["/usr/bin/true"], {"H": "hostname"}, {"password": "x", "hostname": ""})
+
+
+def test_inherited_mapped_var_replaced_by_vault_value(monkeypatch):
+    monkeypatch.setenv("PGPASSWORD", "inherited-parent-value")
+    r = run_with_secret(["/usr/bin/printenv", "PGPASSWORD"], {"PGPASSWORD": "password"}, ENTRY)
+    assert "inherited-parent-value" not in r.stdout and r.stdout.strip() == "[REDACTED]"
