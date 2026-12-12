@@ -115,7 +115,8 @@ def revoke_all(state: dict) -> int:
         if rec["revoked"]:
             continue
         count += 1
-        first_err = first_err or _revoke(state, rec["id"])
+        err = _revoke(state, rec["id"])
+        first_err = first_err or err
     if first_err:
         raise first_err
     return count
