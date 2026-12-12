@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import time
 from dataclasses import dataclass
 
@@ -22,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .paths import audit_log_path, audit_pub_path, ensure_agent_dir, write_private
+from .paths import UnsafePathError, audit_log_path, audit_pub_path, ensure_agent_dir, write_private
 
 ALLOWED_ONCE = "allowed-once"
 ALLOWED_SESSION = "allowed-session"
@@ -125,9 +126,15 @@ def append(record: dict, pub: "bytes | None" = None) -> str:
     rec = dict(record)
     rec.setdefault("ts", time.time())
     ensure_agent_dir()
-    fd = os.open(str(audit_log_path()),
-                 os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
+        fd = os.open(str(audit_log_path()),
+                     os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600)
+    except OSError as e:
+        raise UnsafePathError(f"cannot open audit log: {e}") from e
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UnsafePathError("audit log is not a regular file")
         os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -155,19 +162,32 @@ def _open_line(priv: X25519PrivateKey, line: bytes, prev: str) -> "dict | None":
         ct = base64.b64decode(obj["ct"], validate=True)
         key = _derive(priv.exchange(X25519PublicKey.from_public_bytes(epk)), epk)
         rec = json.loads(ChaCha20Poly1305(key).decrypt(nonce, ct, prev.encode()))
-    except (ValueError, KeyError, TypeError, binascii.Error, InvalidTag):
+    except (ValueError, KeyError, TypeError, binascii.Error, InvalidTag, RecursionError):
         return None
     return rec if isinstance(rec, dict) else None
 
 
+def _not_regular() -> AuditReadResult:
+    return AuditReadResult([], 0, "", 0, "log is not a regular file")
+
+
 def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> AuditReadResult:
     try:
-        fd = os.open(str(audit_log_path()), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(audit_log_path()), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raw = b""
+    except OSError:
+        return _not_regular()
     else:
-        with os.fdopen(fd, "rb") as f:
-            raw = f.read()
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return _not_regular()
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                raw = f.read()
+        except OSError:
+            return _not_regular()
+        finally:
+            os.close(fd)
     lines = [ln for ln in raw.split(b"\n") if ln]
     try:
         key = X25519PrivateKey.from_private_bytes(priv)

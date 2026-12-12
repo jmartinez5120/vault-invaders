@@ -6,7 +6,7 @@ from vi_agent.audit import (
     ALLOWED_ONCE, DENIED, append, generate_keypair, read_all,
     read_public_key, write_public_key,
 )
-from vi_agent.paths import audit_log_path, audit_pub_path, ensure_agent_dir
+from vi_agent.paths import UnsafePathError, audit_log_path, audit_pub_path, ensure_agent_dir
 
 
 def test_append_read_roundtrip(vi_home):
@@ -104,7 +104,7 @@ def test_symlinked_files_refused(vi_home, tmp_path):
     try:
         append({"decision": DENIED})
         raised = False
-    except OSError:
+    except UnsafePathError:
         raised = True
     assert raised and target.read_bytes() == b""
     audit_pub_path().unlink()
@@ -127,3 +127,102 @@ def test_unterminated_tail_still_chains(vi_home):
     p.write_bytes(p.read_bytes().rstrip(b"\n"))
     append({"decision": DENIED})
     assert read_all(priv).broken_at is None
+
+
+# ---- hostile-file robustness (fix round 1) ----
+import base64 as _b64
+import json as _json
+
+import pytest
+
+from vi_agent import audit as _audit
+
+
+def _run_guarded(fn, timeout=5):
+    out = {}
+    def go():
+        try:
+            out["r"] = fn()
+        except BaseException as e:  # noqa: BLE001
+            out["e"] = e
+    t = threading.Thread(target=go, daemon=True)
+    t.start(); t.join(timeout)
+    assert not t.is_alive(), "hung"
+    if "e" in out:
+        raise out["e"]
+    return out["r"]
+
+
+def test_raw_nested_json_line_is_broken_not_crash(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    with open(audit_log_path(), "ab") as f:
+        f.write(b"[" * 200000 + b"\n")
+    r = read_all(priv)
+    assert r.broken_at == 1 and len(r.records) == 1
+
+
+def test_sealed_nested_plaintext_is_broken_not_crash(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    real = _json.dumps
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from cryptography.hazmat.primitives import serialization as s
+    lines = audit_log_path().read_bytes().split(b"\n")
+    prev = _audit._sha(lines[0])
+    eph = X25519PrivateKey.generate()
+    epk = eph.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw)
+    key = _audit._derive(eph.exchange(X25519PublicKey.from_public_bytes(pub)), epk)
+    nonce = b"\0" * 12
+    ct = ChaCha20Poly1305(key).encrypt(nonce, b"[" * 200000 + b"]" * 200000, prev.encode())
+    b = lambda x: _b64.b64encode(x).decode()
+    line = real({"v": 1, "prev": prev, "epk": b(epk), "n": b(nonce), "ct": b(ct)})
+    with open(audit_log_path(), "ab") as f:
+        f.write(line.encode() + b"\n")
+    r = read_all(priv)
+    assert r.broken_at == 1 and len(r.records) == 1
+
+
+def _assert_not_regular(r):
+    assert r.records == [] and r.line_count == 0 and r.head == ""
+    assert r.broken_at == 0 and r.tripwire == "log is not a regular file"
+
+
+def test_read_all_fifo_does_not_hang(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    os.mkfifo(audit_log_path())
+    _assert_not_regular(_run_guarded(lambda: read_all(priv)))
+
+
+def test_read_all_symlink(vi_home, tmp_path):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    audit_log_path().symlink_to(tmp_path / "x")
+    _assert_not_regular(_run_guarded(lambda: read_all(priv)))
+
+
+def test_read_all_directory(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    audit_log_path().mkdir()
+    _assert_not_regular(_run_guarded(lambda: read_all(priv)))
+
+
+def test_read_all_missing_is_empty(vi_home):
+    priv, _ = generate_keypair()
+    r = read_all(priv)
+    assert r.records == [] and r.broken_at is None and r.tripwire is None
+
+
+def test_append_fifo_refused(vi_home):
+    _, pub = generate_keypair(); write_public_key(pub)
+    os.mkfifo(audit_log_path())
+    with pytest.raises(UnsafePathError):
+        _run_guarded(lambda: append({"decision": DENIED}))
+
+
+def test_append_symlink_refused(vi_home, tmp_path):
+    _, pub = generate_keypair(); write_public_key(pub)
+    audit_log_path().symlink_to(tmp_path / "x")
+    with pytest.raises(UnsafePathError):
+        _run_guarded(lambda: append({"decision": DENIED}))
+    assert not (tmp_path / "x").exists()
