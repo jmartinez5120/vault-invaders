@@ -121,8 +121,24 @@ def test_form_space_toggles_agent_access_and_not_text(vi_home):
     assert app.form["agent_access"] is True
     app.handle_form_input(ord("x"))
     assert app.form["agent_access"] is True
-    app.handle_form_input(ord("\n"))
+    app.handle_form_input(vi.curses.KEY_LEFT)
     assert app.form["agent_access"] is False
+    app.handle_form_input(vi.curses.KEY_RIGHT)
+    assert app.form["agent_access"] is True
+
+
+def test_form_enter_on_agent_access_saves_not_toggles(vi_home):
+    import vault_invaders as vi
+    app = vi.VaultApp.__new__(vi.VaultApp)
+    app.form = {"agent_access": True}
+    app.form_fields = ["system", "agent_access"]
+    app.form_field = 1
+    app._tag_custom_mode = False
+    saved = []
+    app._save_form = lambda: saved.append(dict(app.form))
+    app.handle_form_input(ord("\n"))
+    assert app.form["agent_access"] is True
+    assert saved == [{"agent_access": True}]
 
 
 def test_change_pw_vault_save_fails_rollback_ok(vi_home, monkeypatch):

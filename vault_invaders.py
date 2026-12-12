@@ -2389,7 +2389,7 @@ class VaultApp:
             except ValueError: ci = 0
             ci = (ci + 1) % len(all_opts)
             self.form["tag"] = all_opts[ci]
-        elif field == "agent_access" and key in (ord(" "), ord("\n"), curses.KEY_LEFT, curses.KEY_RIGHT):
+        elif field == "agent_access" and key in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
             toggle_agent_access(self.form)
         elif key == 7 and field == "password":  # Ctrl+G
             self._open_password_gen("form")
