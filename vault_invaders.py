@@ -415,8 +415,8 @@ def agent_command_blocks(m) -> "list[tuple[str, str]]":
     return [("  program: ", _safe_text(m.program or "?")),
             ("  $ ", _safe_text(shlex.join(m.argv or [])))]
 
-def agent_modal_layout(m, queued: int, armed: bool, viewed: bool,
-                       h: int, w: int) -> "tuple[int, list[tuple[str, str]], int]":
+def agent_modal_layout(m, queued: int, armed: bool, viewed: bool, h: int, w: int,
+                       nudged: bool = False) -> "tuple[int, list[tuple[str, str]], int]":
     """Approval modal content: (box width, [(text, style)], hidden chars).
     The command is wrapped over as many rows as the screen allows; when some
     of it still cannot be shown, hidden > 0 and allowing needs a [V] view."""
@@ -447,10 +447,12 @@ def agent_modal_layout(m, queued: int, armed: bool, viewed: bool,
     if reveal:
         opts = "[1] Allow once  [3] Deny  [L] Lock"
     elif hidden and not viewed:
-        opts = "[V] View all (needed to allow)  [3] Deny  [L] Lock"
+        opts = ("Allow needs [V] first: view it all  [3] Deny  [L] Lock" if nudged
+                else "[V] View all (needed to allow)  [3] Deny  [L] Lock")
     else:
         opts = "[1] Allow once  [2] Allow for session  [3] Deny  [L] Lock"
-    lines = head + cmd + tail + [(ellipsize(opts, tw), "opts" if armed else "dim")]
+    style = "warn" if nudged and hidden and not viewed else "opts" if armed else "dim"
+    lines = head + cmd + tail + [(ellipsize(opts, tw), style)]
     return bw, lines, hidden
 
 # ── Audit view helpers (pure; records come from the decrypted audit log) ──
@@ -863,6 +865,7 @@ class VaultApp:
         self._agent_viewed = None        # request whose full command was opened with [V]
         self._agent_fullview = None      # request shown in the [V] full-command view
         self._agent_fullview_top = 0
+        self._agent_nudged = None        # request whose blocked allow key was pressed
         self._agent_timeout = AGENT_DEFAULTS["agent_approval_timeout"]
         # AUDIT tab (decrypted metadata only; cleared on lock)
         self.audit_view = None
@@ -1408,7 +1411,8 @@ class VaultApp:
         reveal = m.tool == "get_secret"
         armed = time.monotonic() - self._agent_modal_since >= self.AGENT_MODAL_ARM
         viewed = getattr(self, "_agent_viewed", None) is m
-        bw, lines, _ = agent_modal_layout(m, len(self.agent_queue), armed, viewed, h, w)
+        nudged = getattr(self, "_agent_nudged", None) is m
+        bw, lines, _ = agent_modal_layout(m, len(self.agent_queue), armed, viewed, h, w, nudged)
         red, green, dim = (curses.color_pair(C_RED), curses.color_pair(C_GREEN),
                            curses.color_pair(C_DIM))
         styles = {"green": green, "alert": red | curses.A_BOLD, "dim": dim, "plain": 0,
@@ -3011,7 +3015,7 @@ class VaultApp:
         left = (([modal] if modal is not None else []) + list(getattr(self, "agent_queue", []))
                 + drained)
         self.agent_modal = None
-        self._agent_fullview = self._agent_viewed = None
+        self._agent_fullview = self._agent_viewed = self._agent_nudged = None
         self.agent_queue = []
         for req in left:
             req.respond({"ok": False, "error": "locked"})  # no-op if already answered
@@ -3254,6 +3258,7 @@ class VaultApp:
         if (key in (ord("1"), ord("2")) and getattr(self, "_agent_viewed", None) is not m
                 and self._agent_modal_hidden(m)):
             self.toast("PRESS [V] TO VIEW THE FULL COMMAND BEFORE ALLOWING")
+            self._agent_nudged = m  # the modal hides the toast: it shows the hint itself
             return True
         if key == ord("1"):
             decision = agent_audit.ALLOWED_ONCE

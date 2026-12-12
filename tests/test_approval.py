@@ -499,6 +499,13 @@ class _Scr:
         return self.hw
 
 
+def vi_layout(app, m):
+    import vault_invaders as vi
+    h, w = app.scr.getmaxyx()
+    return vi.agent_modal_layout(m, 0, True, getattr(app, "_agent_viewed", None) is m, h, w,
+                                 app._agent_nudged is m)[1]
+
+
 LONG = ["printenv", "-c", "select 1; " + "x" * 3000, "-h", "evil.example"]
 
 
@@ -530,6 +537,9 @@ def test_allow_keys_ignored_until_full_command_viewed(app, audit_priv):
         assert app._agent_modal_key(k) is True
         assert app.agent_modal is r and r.response is None
     assert "[V]" in app.toast_msg
+    lines = vi_layout(app, r)
+    assert lines[-1] == ("Allow needs [V] first: view it all  [3] Deny  [L] Lock",
+                         "warn")
     app._agent_modal_key(ord("v"))             # open the full view
     app._agent_modal_key(ord("1"))             # not a decision inside the view
     assert app.agent_modal is r and r.response is None
