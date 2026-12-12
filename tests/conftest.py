@@ -21,3 +21,14 @@ def vi_home(monkeypatch):
         yield home
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def sockdir():
+    """A fresh 0700 directory under /tmp, short enough for a Unix socket path."""
+    d = Path(tempfile.mkdtemp(dir="/tmp", prefix="vs"))
+    d.chmod(0o700)
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
