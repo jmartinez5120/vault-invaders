@@ -39,18 +39,11 @@ import string
 import textwrap
 from pathlib import Path
 
-from vi_agent.bundle import bundle_path
-from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir, socket_path
-from vi_agent.tokens import (
-    TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
-    revoke_token, token_status,
-)
-from vi_agent.audit import generate_keypair, write_public_key
-from vi_agent import audit as agent_audit
-from vi_agent.allowlist import resolve_program
-from vi_agent.entries import AmbiguousEntry, EntryNotFound, find_entry, list_matching
-from vi_agent.ipc import AgentSocketServer, AlreadyRunning
-from vi_agent.runner import ALLOWED_FIELDS
+# Must stay 3.9-parsable up to here: stock macOS python3 is 3.9.
+if sys.version_info < (3, 10):
+    print("Vault Invaders now needs Python 3.10+. Re-run install.sh to rebuild its virtualenv.",
+          file=sys.stderr)
+    sys.exit(1)
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
@@ -63,6 +56,20 @@ try:
 except ImportError:
     print("\n  ⚠  pip3 install argon2-cffi\n")
     sys.exit(1)
+
+# vi_agent needs cryptography, so it comes after the friendly hints above.
+from vi_agent.bundle import bundle_path
+from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir, socket_path
+from vi_agent.tokens import (
+    TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
+    revoke_token, token_status,
+)
+from vi_agent.audit import generate_keypair, write_public_key
+from vi_agent import audit as agent_audit
+from vi_agent.allowlist import resolve_program
+from vi_agent.entries import AmbiguousEntry, EntryNotFound, find_entry, list_matching
+from vi_agent.ipc import AgentSocketServer, AlreadyRunning
+from vi_agent.runner import ALLOWED_FIELDS
 
 # ── Secure memory utilities ────────────────────────────────────────────
 def secure_zero(obj):
