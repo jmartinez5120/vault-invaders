@@ -3531,17 +3531,15 @@ class VaultApp:
             v["error"] = f"AGENT STATE UNAVAILABLE: {e}"
             return
         try:
-            name = agent_audit.rotate_log()
+            # Archives the log and writes log-rotated as the new log's first
+            # record, all under the log's lock, before the slow persist below.
+            agent_audit.rotate_log()
         except (UnsafePathError, OSError) as e:
             v["error"] = f"LOG NOT ROTATED: {e}"
             return
         state["audit_head"] = {"count": 0, "hash": ""}
-        perr = self._persist_agent_state_safely()
-        reason = (f"previous log archived as {name}" if name
-                  else "previous log was missing; new log started")
-        aok = self._agent_audit({"decision": agent_audit.LOG_ROTATED, "reason": reason})
-        self._open_audit()
-        err = perr or ("" if aok else "AUDIT LOG UNAVAILABLE: rotation record not written")
+        err = self._persist_agent_state_safely()
+        self._open_audit()  # verifies the new chain and stores its head
         if err:
             self.audit_view["error"] = err
         else:

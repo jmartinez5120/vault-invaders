@@ -317,3 +317,17 @@ def test_keys_cycle_filters_and_edit_entry(stateful):
     stateful.handle_audit_input(27)
     assert stateful.mode == "tabs"
     assert stateful.handle_audit_input(ord("L")) == "lock"
+
+
+def test_acknowledge_writes_rotation_record_before_persisting(stateful):
+    """The (slow, Argon2) persist must come after log-rotated is already the
+    new log's first record, so no request can slip in ahead of it."""
+    priv = base64.b64decode(stateful._agent_state_cache["audit_private_key"])
+    audit.append({"decision": "denied"})
+    audit_log_path().write_bytes(b"garbage\n")
+    stateful._open_audit()
+    seen = []
+    stateful.persist_agent_state = lambda: seen.append(
+        [r["decision"] for r in audit.read_all(priv).records])
+    stateful._audit_rotate()
+    assert seen and seen[0] == [audit.LOG_ROTATED]

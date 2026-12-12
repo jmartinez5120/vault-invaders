@@ -41,6 +41,7 @@ ISSUED = "issued"
 LOG_ROTATED = "log-rotated"
 
 GENESIS = "0" * 64
+_APPEND_ATTEMPTS = 5
 _INFO = b"vault-invaders-audit-v1"
 _RAW = serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
 
@@ -127,29 +128,41 @@ def append(record: dict, pub: "bytes | None" = None) -> str:
     rec = dict(record)
     rec.setdefault("ts", time.time())
     ensure_agent_dir()
-    try:
-        fd = os.open(str(audit_log_path()),
-                     os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o600)
-    except OSError as e:
-        raise UnsafePathError(f"cannot open audit log: {e}") from e
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise UnsafePathError("audit log is not a regular file")
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    path = audit_log_path()
+    for _attempt in range(_APPEND_ATTEMPTS):
         try:
-            last, ends_nl = _last_line(fd)
-            prev = _sha(last) if last else GENESIS
-            line = _seal(pub, prev, rec).encode()
-            data = (b"" if ends_nl else b"\n") + line + b"\n"
-            while data:
-                data = data[os.write(fd, data):]
+            fd = os.open(str(path),
+                         os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600)
+        except OSError as e:
+            raise UnsafePathError(f"cannot open audit log: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise UnsafePathError("audit log is not a regular file")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                # rotate_log may have swapped the file while we waited for the
+                # lock: never write into the archived inode, follow the live one.
+                try:
+                    cur = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+                    continue
+                last, ends_nl = _last_line(fd)
+                prev = _sha(last) if last else GENESIS
+                line = _seal(pub, prev, rec).encode()
+                data = (b"" if ends_nl else b"\n") + line + b"\n"
+                while data:
+                    data = data[os.write(fd, data):]
+                return _sha(line)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-    return _sha(line)
+            os.close(fd)
+    raise UnsafePathError("audit log kept being replaced; record not written")
 
 
 def _open_line(priv: X25519PrivateKey, line: bytes, prev: str) -> "dict | None":
@@ -210,30 +223,123 @@ def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> Aud
     return AuditReadResult(records, len(records), prev, broken, tripwire)
 
 
-def rotate_log(now: "float | None" = None) -> str:
-    """Move audit.log aside as ``audit.log.<unix_ts>.broken`` so a new chain can
-    start. Renames the path itself (a symlink or other non-regular file is moved,
-    never followed) and never overwrites an earlier archive. Returns the archive's
-    file name, or "" when there was no log."""
+
+def _install_new_log(src, data: bytes, how: str) -> None:
+    """Write ``data`` to a temp file in the log's directory and put it at
+    ``src``: ``how`` is "replace" (atomic rename over the old path) or
+    "create" (hard link; FileExistsError if something appeared there)."""
+    tmp = src.with_name(f".{src.name}.{os.urandom(6).hex()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if how == "replace":
+            os.rename(tmp, src)
+        else:
+            os.link(tmp, src, follow_symlinks=False)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _archive_name(src, now: "float | None") -> "list":
+    stem = f"{src.name}.{int(time.time() if now is None else now)}"
+    return [src.with_name(f"{stem}.broken" if n == 0 else f"{stem}.{n}.broken")
+            for n in range(1000)]
+
+
+def _first_record(pub: bytes, reason: str) -> "tuple[bytes, str]":
+    line = _seal(pub, GENESIS, {"decision": LOG_ROTATED, "reason": reason,
+                                "ts": time.time()}).encode()
+    return line + b"\n", _sha(line)
+
+
+def rotate_log(now: "float | None" = None, pub: "bytes | None" = None) -> str:
+    """Archive audit.log as ``audit.log.<unix_ts>.broken`` and start a new log
+    whose first record is LOG_ROTATED (its reason names the archive).
+
+    For a regular log this happens under the log's exclusive flock: the old
+    path is hard-linked to the archive and a fully written new log is renamed
+    over it before the lock is released, so the path never goes missing and
+    appenders waiting on the old inode notice the swap and re-open (see
+    append). A non-regular path (symlink, directory, fifo) is moved aside
+    itself, never followed. Never overwrites an earlier archive. Returns the
+    archive's file name, or "" when there was no log."""
+    if pub is None:
+        pub = read_public_key()
+    if pub is None:
+        raise OSError("audit public key missing")
     ensure_agent_dir()
     src = audit_log_path()
-    if not os.path.lexists(src):
-        return ""
-    stem = f"{src.name}.{int(time.time() if now is None else now)}"
-    for n in range(1000):
-        dst = src.with_name(f"{stem}.broken" if n == 0 else f"{stem}.{n}.broken")
-        if os.path.lexists(dst):
-            continue
+    for _attempt in range(5):
         try:
-            # link + unlink refuses an existing destination (rename would clobber it)
-            os.link(src, dst, follow_symlinks=False)
-        except FileExistsError:
-            continue
+            fd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            data, _ = _first_record(pub, "previous log was missing; new log started")
+            try:
+                _install_new_log(src, data, "create")
+            except FileExistsError:
+                continue  # an appender created it meanwhile: rotate that one
+            return ""
         except OSError:
-            if os.path.lexists(dst):
-                continue
-            os.rename(src, dst)  # e.g. a directory: cannot be hard-linked
-            return dst.name
-        os.unlink(src)
-        return dst.name
-    raise OSError("too many archived audit logs")
+            fd = None  # symlink (ELOOP) or otherwise unopenable: move the path itself
+        if fd is not None:
+            try:
+                regular = stat.S_ISREG(os.fstat(fd).st_mode)
+                if not regular:
+                    os.close(fd); fd = None
+            except OSError:
+                os.close(fd); fd = None
+        if fd is None:
+            for dst in _archive_name(src, now):
+                if os.path.lexists(dst):
+                    continue
+                try:
+                    os.link(src, dst, follow_symlinks=False)
+                    os.unlink(src)
+                except FileExistsError:
+                    continue
+                except OSError:
+                    if os.path.lexists(dst):
+                        continue
+                    os.rename(src, dst)  # e.g. a directory: cannot be hard-linked
+                data, _ = _first_record(pub, f"previous log archived as {dst.name}")
+                try:
+                    _install_new_log(src, data, "create")
+                except FileExistsError:
+                    pass  # an appender started a new regular log first; keep it
+                return dst.name
+            raise OSError("too many archived audit logs")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                st = os.fstat(fd)
+                try:
+                    cur = os.lstat(src)
+                except FileNotFoundError:
+                    continue
+                if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+                    continue  # swapped under us: start over on the live file
+                for dst in _archive_name(src, now):
+                    if os.path.lexists(dst):
+                        continue
+                    try:
+                        os.link(src, dst, follow_symlinks=False)
+                    except FileExistsError:
+                        continue
+                    data, _ = _first_record(pub, f"previous log archived as {dst.name}")
+                    _install_new_log(src, data, "replace")
+                    return dst.name
+                raise OSError("too many archived audit logs")
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    raise OSError("audit log kept changing during rotation")

@@ -1,6 +1,9 @@
 import os
 import stat
 import threading
+import time
+
+import pytest
 
 from vi_agent.audit import (
     ALLOWED_ONCE, DENIED, append, generate_keypair, read_all,
@@ -231,19 +234,38 @@ def test_append_symlink_refused(vi_home, tmp_path):
 # ---- Task 11: rotating a broken log ----------------------------------------
 
 def test_rotate_log_archives_and_starts_fresh(vi_home):
-    from vi_agent.audit import LOG_ROTATED, rotate_log
+    from vi_agent.audit import rotate_log
     priv, pub = generate_keypair(); write_public_key(pub)
     append({"decision": DENIED}); append({"decision": DENIED})
     name = rotate_log(now=1700000000)
     assert name == "audit.log.1700000000.broken"
-    assert not audit_log_path().exists()
     archived = audit_log_path().with_name(name)
     assert len(archived.read_bytes().splitlines()) == 2
     assert stat.S_IMODE(archived.stat().st_mode) == 0o600
-    assert rotate_log(now=1700000000) == ""  # nothing left to rotate
-    append({"decision": LOG_ROTATED})
+    assert stat.S_IMODE(audit_log_path().stat().st_mode) == 0o600
     r = read_all(priv, expected_head=(0, ""))
     assert [x["decision"] for x in r.records] == ["log-rotated"] and r.broken_at is None
+    assert name in r.records[0]["reason"]
+    append({"decision": DENIED})  # the new chain continues normally
+    assert [x["decision"] for x in read_all(priv).records] == ["log-rotated", DENIED]
+
+
+def test_rotate_log_without_a_log_starts_one(vi_home):
+    from vi_agent.audit import rotate_log
+    priv, pub = generate_keypair(); write_public_key(pub)
+    assert rotate_log(now=1) == ""
+    recs = read_all(priv).records
+    assert [x["decision"] for x in recs] == ["log-rotated"] and "missing" in recs[0]["reason"]
+
+
+def test_rotate_log_needs_public_key(vi_home):
+    from vi_agent.audit import rotate_log
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    audit_pub_path().unlink()
+    with pytest.raises(OSError):
+        rotate_log(now=1)
+    assert audit_log_path().exists()  # nothing moved
 
 
 def test_rotate_log_never_clobbers_an_archive(vi_home):
@@ -251,7 +273,6 @@ def test_rotate_log_never_clobbers_an_archive(vi_home):
     _, pub = generate_keypair(); write_public_key(pub)
     append({"decision": DENIED})
     assert rotate_log(now=5) == "audit.log.5.broken"
-    append({"decision": DENIED})
     second = rotate_log(now=5)
     assert second != "audit.log.5.broken" and second.startswith("audit.log.5.")
     assert audit_log_path().with_name("audit.log.5.broken").exists()
@@ -259,10 +280,87 @@ def test_rotate_log_never_clobbers_an_archive(vi_home):
 
 def test_rotate_log_symlink_moves_link_not_target(vi_home, tmp_path):
     from vi_agent.audit import rotate_log
-    ensure_agent_dir()
+    _, pub = generate_keypair(); write_public_key(pub)
     target = tmp_path / "victim"; target.write_text("keep")
     audit_log_path().symlink_to(target)
     name = rotate_log(now=7)
     assert audit_log_path().with_name(name).is_symlink()
-    assert not os.path.lexists(audit_log_path())
+    assert not audit_log_path().is_symlink() and audit_log_path().is_file()
     assert target.read_text() == "keep"
+
+
+def test_rotate_log_directory_is_moved_aside(vi_home):
+    from vi_agent.audit import rotate_log
+    priv, pub = generate_keypair(); write_public_key(pub)
+    audit_log_path().mkdir()
+    name = rotate_log(now=8)
+    assert audit_log_path().with_name(name).is_dir()
+    assert [x["decision"] for x in read_all(priv).records] == ["log-rotated"]
+
+
+def test_appender_that_opened_before_rotation_lands_in_new_log(vi_home, monkeypatch):
+    """An append whose fd was opened on the old inode before rotate_log must
+    not write into the archive: it re-opens and writes to the live log."""
+    from vi_agent import audit as A
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED, "n": 0})
+    opened, go = threading.Event(), threading.Event()
+    real_open = os.open
+    paused = {"done": False}
+
+    def slow_open(path, flags, *a, **kw):
+        fd = real_open(path, flags, *a, **kw)
+        if (threading.current_thread().name == "appender" and not paused["done"]
+                and str(path) == str(audit_log_path())):
+            paused["done"] = True
+            opened.set()
+            go.wait(5)
+        return fd
+    monkeypatch.setattr(A.os, "open", slow_open)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("h", append({"decision": DENIED, "n": 1})),
+                         name="appender", daemon=True)
+    t.start()
+    assert opened.wait(5)
+    name = _run_guarded(lambda: A.rotate_log(now=9))
+    go.set(); t.join(5)
+    assert not t.is_alive(), "hung"
+    archived = audit_log_path().with_name(name)
+    assert len(archived.read_bytes().splitlines()) == 1  # nothing written into the archive
+    recs = read_all(priv).records
+    assert [(x["decision"], x.get("n")) for x in recs] == [("log-rotated", None), (DENIED, 1)]
+
+
+def test_rotation_under_concurrent_appends_loses_nothing(vi_home):
+    from vi_agent.audit import rotate_log
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED, "n": -1})
+    stop = threading.Event()
+    written = []
+
+    def writer(k):
+        i = 0
+        while not stop.is_set() and i < 5000:
+            append({"decision": DENIED, "n": f"{k}-{i}"}); written.append(1); i += 1
+            time.sleep(0.001)  # flock is not fair: leave rotate_log a chance to get the lock
+    ts = [threading.Thread(target=writer, args=(k,), daemon=True) for k in range(4)]
+    for t in ts:
+        t.start()
+    time.sleep(0.05)
+    name = _run_guarded(lambda: rotate_log(now=11), timeout=15)
+    time.sleep(0.05)  # let writers continue into the new log
+    stop.set()
+    for t in ts:
+        t.join(10)
+        assert not t.is_alive(), "hung"
+    new = read_all(priv)
+    assert new.records[0]["decision"] == "log-rotated" and new.broken_at is None
+    assert len(new.records) > 1  # writers really were running across the rotation
+    old = audit_log_path().with_name(name).read_bytes().splitlines()
+    # every record is in exactly one of the two files, both chains intact
+    assert len(old) + len(new.records) == 1 + len(written) + 1
+    import hashlib, json
+    prev = "0" * 64
+    for ln in old:
+        assert json.loads(ln)["prev"] == prev
+        prev = hashlib.sha256(ln).hexdigest()
