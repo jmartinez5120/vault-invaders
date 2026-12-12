@@ -17,6 +17,9 @@ mkdir -p "$DIST/$NAME"
 
 # Copy distribution files
 cp "$SCRIPT_DIR/vault_invaders.py" "$DIST/$NAME/"
+cp "$SCRIPT_DIR/vault_agent.py"    "$DIST/$NAME/"
+cp -R "$SCRIPT_DIR/vi_agent"      "$DIST/$NAME/"
+find "$DIST/$NAME/vi_agent" -name __pycache__ -prune -exec rm -rf {} +
 cp "$SCRIPT_DIR/install.sh"        "$DIST/$NAME/"
 cp "$SCRIPT_DIR/LICENSE"           "$DIST/$NAME/"
 cp "$SCRIPT_DIR/README.md"        "$DIST/$NAME/"

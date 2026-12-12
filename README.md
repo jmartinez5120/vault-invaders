@@ -33,7 +33,7 @@ A terminal-based password manager with arcade-style UI and strong encryption.
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.10+
 - macOS or Linux
 
 ## Install

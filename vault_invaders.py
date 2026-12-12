@@ -99,9 +99,20 @@ def decrypt_entry_fast(blob: bytes, session_key: bytes) -> dict:
     return json.loads(plaintext.decode("utf-8"))
 
 # ── Config file ─────────────────────────────────────────────────────────
-CONFIG_PATH = Path.home() / ".vault_invaders.conf"
-DEFAULT_VAULT = Path.home() / ".vault_invaders.enc"
-LOCKOUT_PATH = Path.home() / ".vault_invaders.lock"
+_VI_HOME = os.environ.get("VAULT_INVADERS_HOME")
+if _VI_HOME:
+    # Relocated state dir (used by tests so they never touch the real vault).
+    _VI_HOME_PATH = Path(_VI_HOME)
+    if not _VI_HOME_PATH.is_symlink():
+        _VI_HOME_PATH.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _VI_HOME_PATH.chmod(0o700)
+    CONFIG_PATH = _VI_HOME_PATH / "vault_invaders.conf"
+    DEFAULT_VAULT = _VI_HOME_PATH / "vault_invaders.enc"
+    LOCKOUT_PATH = _VI_HOME_PATH / "vault_invaders.lock"
+else:
+    CONFIG_PATH = Path.home() / ".vault_invaders.conf"
+    DEFAULT_VAULT = Path.home() / ".vault_invaders.enc"
+    LOCKOUT_PATH = Path.home() / ".vault_invaders.lock"
 
 def load_config() -> dict:
     defaults = {"vault_path": str(DEFAULT_VAULT)}

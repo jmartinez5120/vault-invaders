@@ -18,19 +18,37 @@ if [[ ! -f "$VAULT_SCRIPT" ]]; then
   exit 1
 fi
 
-if ! command -v python3 &>/dev/null; then
-  echo "  ERROR: python3 is not installed"
+PYTHON=""
+PY_FOUND=""
+for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  if command -v "$candidate" &>/dev/null; then
+    [[ -z "$PY_FOUND" ]] && PY_FOUND="$("$candidate" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+    if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null; then
+      PYTHON="$candidate"
+      break
+    fi
+  fi
+done
+
+if [[ -z "$PYTHON" ]]; then
+  echo "  ERROR: Python 3.10+ required (found ${PY_FOUND:-none}). Install with: brew install python"
   exit 1
 fi
+echo "  Using $PYTHON"
 
 # ── Create virtual environment ─────────────────────────────
+if [[ -x "$VENV_DIR/bin/python3" ]] && ! "$VENV_DIR/bin/python3" -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null; then
+  echo "  Existing virtual environment is older than Python 3.10; recreating ..."
+  rm -rf "$VENV_DIR"
+fi
+
 if [[ ! -d "$VENV_DIR" ]]; then
   echo "  Creating virtual environment at $VENV_DIR ..."
-  python3 -m venv "$VENV_DIR"
+  "$PYTHON" -m venv "$VENV_DIR"
 fi
 
 echo "  Installing dependencies ..."
-"$VENV_DIR/bin/pip" install "cryptography==46.0.6" "argon2-cffi==25.1.0"
+"$VENV_DIR/bin/pip" install "cryptography==46.0.6" "argon2-cffi==25.1.0" "mcp==2.3.0"
 
 # ── Install alias ──────────────────────────────────────────
 if [[ ! -f "$ZSHRC" ]]; then
