@@ -236,6 +236,11 @@ so a fully compromised process running as your user (malware) is out of scope.
 - **Tokens are snapshots.** A token's bundle holds copies of the entries as they were when it was
   issued. Later edits to those entries (a rotated password, for example) are not seen until you
   issue a new token.
+- **"The model never sees a secret" holds only by default.** Once you enable raw reveal, every
+  `get_secret` call you approve or allow through a token puts the value into the model's context.
+  So does any allowed program that prints its environment or otherwise outputs the secret in a
+  form the redaction does not catch. While a child process runs, it carries the secret in its
+  environment.
 - **Interactive mode trusts your approval.** There is no allowlist in interactive mode: you see
   the resolved program and full command line in the modal and decide.
 
@@ -264,7 +269,8 @@ Deny the agent direct access to the vault's files. For Claude Code, add this to
       "denyRead": [
         "~/.vault_invaders",
         "~/.vault_invaders.conf",
-        "~/.vault_invaders.enc"
+        "~/.vault_invaders.enc",
+        "~/.claude.json"
       ],
       "denyWrite": [
         "~/.vault_invaders",
@@ -276,10 +282,15 @@ Deny the agent direct access to the vault's files. For Claude Code, add this to
 }
 ```
 
-`permissions.deny` covers Claude Code's file tools. `sandbox` makes Bash commands run in an
-OS-level sandbox that cannot read or write those paths. The `~/.claude.json` rules keep the agent's
-file tools away from a token stored there. If you moved the vault (Config → Change Vault Location),
-add that path too.
+The `Read`/`Edit` permission rules cover Claude Code's file tools. The `sandbox` rules cover
+Bash: commands run in an OS-level sandbox that cannot read or write those paths. Both deny
+`~/.claude.json`, where `claude mcp add` stores a token. If you moved the vault (Config → Change
+Vault Location), add that path too.
+
+**Check that the sandbox rules took effect.** `~/` is documented for permission rules. Whether the
+`sandbox.filesystem` deny lists expand `~/` can depend on your Claude Code version. Verify with
+`/sandbox`, or ask the agent to run `cat ~/.vault_invaders.conf` in Bash and confirm it is denied.
+If it is not denied, use absolute paths instead (e.g. `/Users/<you>/.vault_invaders`).
 
 ## License
 
