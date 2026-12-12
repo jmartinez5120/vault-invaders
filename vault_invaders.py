@@ -890,6 +890,16 @@ class VaultApp:
             lc = curses.color_pair(C_GREEN) if active else curses.color_pair(C_DIM)
             self.s(row, x+2, labels[field], lc)
             self.zone(row, x, 2, w, "form_field", fi)
+            if field == "agent_access":
+                on = self.form.get("agent_access") is True
+                mark = "[x]" if on else "[ ]"
+                self.s(row, x+2+len(labels[field])+2, f"{mark} allow AI agents read access",
+                       curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM))
+                self.zone(row, x+2, 1, w-4, "toggle_agent_access")
+                if active:
+                    self.s(row, x + w - 16, "SPACE: toggle", curses.color_pair(C_DIM))
+                row += 1  # compact: one row plus spacing
+                continue
             row += 1
             if field == "env":
                 ex = x + 4
@@ -931,14 +941,6 @@ class VaultApp:
                     # Show custom tag if set
                     if cur_tag and cur_tag not in TAGS:
                         self.s(row, x+4, f" {cur_tag} ", curses.color_pair(C_WHITE) | curses.A_BOLD)
-            elif field == "agent_access":
-                on = self.form.get("agent_access") is True
-                mark = "[x]" if on else "[ ]"
-                self.s(row, x+4, f"{mark} allow AI agents read access",
-                       curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM))
-                self.zone(row, x+4, 1, 34, "toggle_agent_access")
-                if active:
-                    self.s(row, x + w - 16, "SPACE: toggle", curses.color_pair(C_DIM))
             elif field == "notes":
                 val = self.form.get(field, "")
                 preview = val.replace("\n", " ")[:w-20] if val else "(empty)"
@@ -2138,7 +2140,8 @@ class VaultApp:
                 try:
                     save_agent_state(self.agent_state(), cur)
                 except Exception:
-                    pass
+                    self.cfg_error = "VAULT SAVE FAILED; AGENT STATE ON NEW PW - DO NOT LOCK, RETRY"
+                    return
             self.cfg_error = "VAULT SAVE FAILED"; return
         self.master_pw = new
         secure_zero(self._master_pw_buf)

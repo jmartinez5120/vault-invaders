@@ -123,3 +123,39 @@ def test_form_space_toggles_agent_access_and_not_text(vi_home):
     assert app.form["agent_access"] is True
     app.handle_form_input(ord("\n"))
     assert app.form["agent_access"] is False
+
+
+def test_change_pw_vault_save_fails_rollback_ok(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch)
+    app.cfg_pw_fields = {"current": "old-password", "new": "new-password", "confirm": "new-password"}
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(vi, "save_vault", boom)
+    app._apply_change_pw()
+    assert app.cfg_error == "VAULT SAVE FAILED"
+    assert app.master_pw == "old-password"
+    assert vi.load_agent_state("old-password")["tokens"] == [{"id": "t"}]
+    assert vi.load_vault_data("old-password")
+
+
+def test_change_pw_vault_save_and_rollback_fail(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch)
+    app.cfg_pw_fields = {"current": "old-password", "new": "new-password", "confirm": "new-password"}
+    real = vi.save_agent_state
+
+    def flaky(state, pw):
+        if pw == "old-password":
+            raise OSError("rollback fails")
+        return real(state, pw)
+    monkeypatch.setattr(vi, "save_agent_state", flaky)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(vi, "save_vault", boom)
+    app._apply_change_pw()
+    assert "AGENT STATE ON NEW PW" in app.cfg_error
+    assert app._agent_state_cache is not None
+    assert app.master_pw == "old-password"
