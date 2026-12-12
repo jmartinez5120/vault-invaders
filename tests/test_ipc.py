@@ -418,3 +418,20 @@ def test_connect_clears_timeout_after_hello(server, sockdir):
     s = _connect(sockdir / "s", "t", 1)
     assert s.gettimeout() is None
     s.close()
+
+
+def test_stop_closes_never_reading_client(sockdir, monkeypatch):
+    import vi_agent.ipc as ipc
+    monkeypatch.setattr(ipc, "SEND_TIMEOUT", 0.5, raising=False)
+    big = [{"system": "s" * 1000, "username": str(i)} for i in range(900)]  # ~0.9 MB reply
+    srv = AgentSocketServer(sockdir / "s", lambda q: big, 5, 10); srv.start()
+    c = connect(sockdir / "s", "t", 1)
+    send_msg(c, {"op": "list", "query": ""})  # ...and never read the reply
+    time.sleep(0.3)  # let the server block in sendall
+    threads = list(srv._threads.values())
+    assert threads
+    srv.stop()
+    for t in threads:
+        t.join(0.5 + 2)
+    assert not any(t.is_alive() for t in threads)
+    c.close()

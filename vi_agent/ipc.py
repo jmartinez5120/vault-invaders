@@ -25,6 +25,7 @@ from .ratelimit import RateLimiter
 MAX_MSG = 1 << 20
 MAX_CONNECTIONS = 8
 CONNECT_TIMEOUT = 5.0
+SEND_TIMEOUT = 5.0  # a client that stops reading is dropped after this
 PRE_APPROVED_WAIT = 5
 _POLL = 0.2
 
@@ -78,6 +79,15 @@ def recv_msg(sock: socket.socket) -> "dict | None":
 
 
 # ---- peer credentials ------------------------------------------------------
+
+def _set_send_timeout(sock: socket.socket, seconds: float) -> None:
+    """SO_SNDTIMEO: a blocked send fails instead of hanging. shutdown() does
+    not wake a blocked sendall on Darwin, so this is what bounds stop()."""
+    sec = int(seconds)
+    usec = int((seconds - sec) * 1_000_000)
+    fmt = "qi4x" if sys.platform == "darwin" else "ll"  # struct timeval
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack(fmt, sec, usec))
+
 
 def _peercred_supported() -> bool:
     return sys.platform == "darwin" or hasattr(socket, "SO_PEERCRED")
@@ -322,6 +332,11 @@ class AgentSocketServer:
                     time.sleep(_POLL)  # e.g. EMFILE: back off, don't spin
                     continue
                 conn.settimeout(None)
+                try:
+                    _set_send_timeout(conn, SEND_TIMEOUT)
+                except OSError:
+                    conn.close()  # fail closed: no unbounded sends
+                    continue
                 with self._lock:
                     if self._stopped or len(self._conns) >= MAX_CONNECTIONS:
                         conn.close()
