@@ -33,10 +33,16 @@ import random
 import math
 import ctypes
 import secrets
+import shlex
 import string
+import textwrap
 from pathlib import Path
 
-from vi_agent.paths import agent_state_path, ensure_agent_dir
+from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir
+from vi_agent.tokens import (
+    TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
+    revoke_token, token_status,
+)
 from vi_agent.audit import generate_keypair, write_public_key
 
 try:
@@ -263,6 +269,104 @@ def toggle_agent_access(form: dict) -> bool:
     """Flip the agent_access flag in a form dict; returns the new value."""
     form["agent_access"] = form.get("agent_access") is not True
     return form["agent_access"]
+
+# ── Agent access settings (config keys; all default off) ─────────────────
+AGENT_DEFAULTS = {
+    "agent_interactive": False,
+    "agent_unattended": False,
+    "agent_allow_reveal": False,
+    "agent_rate_limit": 10,
+    "agent_approval_timeout": 60,
+    "agent_restrict_commands": True,
+    "agent_default_programs": [],
+}
+RATE_LIMIT_CHOICES = [5, 10, 30, 60]
+TIMEOUT_CHOICES = [30, 60, 120]
+TTL_KEYS = list(TTL_CHOICES)
+AGENT_SCRIPT = str(Path(__file__).resolve().parent / "vault_agent.py")
+# Rows of the Agent Access screen, in display order.
+AGENT_ROWS = ["agent_interactive", "agent_unattended", "agent_allow_reveal",
+              "agent_rate_limit", "agent_approval_timeout", "agent_restrict_commands",
+              "agent_default_programs", "issue"]
+AGENT_ROW_LABELS = {
+    "agent_interactive": "Interactive mode", "agent_unattended": "Unattended mode",
+    "agent_allow_reveal": "Allow raw reveal", "agent_rate_limit": "Rate limit",
+    "agent_approval_timeout": "Approval timeout", "agent_restrict_commands": "Restrict commands",
+    "agent_default_programs": "Default programs", "issue": "[ISSUE TOKEN]",
+}
+
+def agent_settings(cfg: dict) -> dict:
+    """AGENT_DEFAULTS overlaid with cfg (defaults' lists are copied, never shared)."""
+    s = {k: (list(v) if isinstance(v, list) else v) for k, v in AGENT_DEFAULTS.items()}
+    s.update(cfg)
+    return s
+
+def agent_flag(settings: dict, key: str) -> bool:
+    """Read a boolean agent setting strictly: anything but a real bool falls back
+    to the safe value (off; on for restrict_commands)."""
+    if key == "agent_restrict_commands":
+        return settings.get(key) is not False
+    return settings.get(key) is True
+
+def _choice(value, choices, default):
+    return value if value in choices else default
+
+def parse_programs(text: str) -> "list[str]":
+    """Comma-separated program list -> stripped, de-duplicated, non-empty names."""
+    out = []
+    for p in text.split(","):
+        p = p.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
+def flagged_entry_indices(index: list) -> "list[int]":
+    """Indices of entries flagged for agent access (the only ones a bundle may hold)."""
+    return [i for i, e in enumerate(index) if e.get("agent_access") is True]
+
+def issue_policy(settings: dict, resolved_programs: "list[str] | None") -> dict:
+    """issue_token keyword args from the settings. programs=None means unrestricted."""
+    return {
+        "allow_reveal": agent_flag(settings, "agent_allow_reveal"),
+        "rate_limit": _choice(settings.get("agent_rate_limit"), RATE_LIMIT_CHOICES,
+                              AGENT_DEFAULTS["agent_rate_limit"]),
+        "programs": list(resolved_programs or []) if agent_flag(settings, "agent_restrict_commands") else None,
+    }
+
+def agent_setup_line(token: str, python: "str | None" = None, script: "str | None" = None) -> str:
+    """The command that registers the MCP server with Claude Code for this token."""
+    python = sys.executable if python is None else python
+    script = AGENT_SCRIPT if script is None else script
+    return (f"claude mcp add vault-invaders -e VAULT_INVADERS_TOKEN={shlex.quote(token)} -- "
+            f"{shlex.quote(python)} {shlex.quote(script)}")
+
+def cycle_choice(choices: list, current, step: int):
+    """Next/previous value in choices (wrapping); an unknown value restarts at the first."""
+    if current not in choices:
+        return choices[0]
+    return choices[(choices.index(current) + step) % len(choices)]
+
+def format_countdown(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return f"{d}d {h:02d}h"
+    if h:
+        return f"{h}h {m:02d}m"
+    return f"{m}m"
+
+def active_token_rows(state: dict, now: "float | None" = None) -> "list[tuple[str, str, bool]]":
+    """(name, time left, unrestricted) for each active token."""
+    now = time.time() if now is None else now
+    return [(str(r.get("name", "")), format_countdown(r["expires"] - now),
+             r.get("allowed_programs") is None)
+            for r in state.get("tokens", []) if token_status(r, now) == "active"]
+
+def wrap_fixed(text: str, width: int) -> "list[str]":
+    width = max(1, width)
+    return [text[i:i + width] for i in range(0, len(text), width)] or [""]
 
 def save_vault(entries: list, password: str):
     vp = get_vault_path()
@@ -494,6 +598,12 @@ class VaultApp:
         self.cfg_import_preview = None
         self.cfg_erase_pw = ""
         self._cfg_theme_choice = load_config().get("theme", "green")
+        # Agent Access state
+        self.agent_cursor = 0
+        self.agent_prog_edit = None      # str buffer while editing default programs
+        self.agent_issue = {}            # issue-token form (no secrets)
+        self._agent_token_buf = None     # bytearray; only while on agent_token_show
+        self._agent_footer_err = ""
         # Import state
         self.import_buffer = ""
         self.import_error = ""
@@ -579,6 +689,7 @@ class VaultApp:
     def _secure_cleanup(self):
         """Zero all sensitive data from memory on lock/quit."""
         self._agent_state_cache = None  # holds the audit private key
+        self._wipe_agent_token()
         # Zero session key
         if hasattr(self, '_session_key'):
             secure_zero(self._session_key)
@@ -1259,6 +1370,7 @@ class VaultApp:
                 ("5","Erase All Credentials","erase_all"),
                 ("6","Auto-Lock Timer","auto_lock"),
                 ("7","Theme","theme"),
+                ("8","Agent Access","agent"),
             ]
             for oi, (num, label, act) in enumerate(opts):
                 sel = oi == self.cfg_cursor
@@ -1493,6 +1605,209 @@ class VaultApp:
             self.s(row, x+20, "[ENTER] Apply", curses.color_pair(C_CYAN)|curses.A_BOLD)
             self.s(row, x+36, "[ESC] Cancel", curses.color_pair(C_DIM))
 
+        elif self.cfg_mode == "agent":
+            self.draw_agent_settings(row, x, w)
+        elif self.cfg_mode == "agent_issue":
+            self.draw_agent_issue(row, x, w)
+        elif self.cfg_mode == "agent_token_show":
+            self.draw_agent_token(row, x, w)
+
+    # ── Agent Access screens ─────────────────────────────────────
+    def _draw_cfg_error(self, row, x, w):
+        if self.cfg_error:
+            for i, ln in enumerate(wrap_fixed(f"⚠ {self.cfg_error}", w-8)[:2]):
+                self.s(row+i, x+4, ln, curses.color_pair(C_RED)|curses.A_BOLD)
+
+    def draw_agent_settings(self, row, x, w):
+        st = self._agent_cfg()
+        self.s(row, x+2, "AGENT ACCESS", curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        self.s(row, x+16, "AI agents get read-only, audited access", curses.color_pair(C_DIM))
+        row += 2
+        vx = x + 26
+        for ri, key in enumerate(AGENT_ROWS):
+            sel = ri == self.agent_cursor
+            pref = "▸ " if sel else "  "
+            base = curses.color_pair(C_GREEN)|curses.A_BOLD if sel else curses.color_pair(C_GREEN)
+            self.s(row, x+2, pref, base)
+            self.zone(row, x+2, 1, w-4, "agent_row", ri)
+            if key == "issue":
+                self.s(row, x+4, AGENT_ROW_LABELS[key], curses.color_pair(C_CYAN)|curses.A_BOLD)
+                row += 1
+                continue
+            self.s(row, x+4, AGENT_ROW_LABELS[key], base)
+            if key == "agent_rate_limit":
+                v = _choice(st.get(key), RATE_LIMIT_CHOICES, AGENT_DEFAULTS[key])
+                self.s(row, vx, f"◂ {v} req/min ▸", base)
+            elif key == "agent_approval_timeout":
+                v = _choice(st.get(key), TIMEOUT_CHOICES, AGENT_DEFAULTS[key])
+                self.s(row, vx, f"◂ {v} s ▸", base)
+            elif key == "agent_default_programs":
+                if self.agent_prog_edit is not None and sel:
+                    txt = self.agent_prog_edit
+                    shown = txt[-(w-34):] if len(txt) > w-34 else txt
+                    self.s(row, vx, shown, curses.color_pair(C_GREEN))
+                    self.s(row, vx+len(shown), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
+                else:
+                    progs = st.get(key) if isinstance(st.get(key), list) else []
+                    txt = ", ".join(str(p) for p in progs) or "(none)"
+                    self.s(row, vx, txt[:w-34], base if progs else curses.color_pair(C_DIM))
+            else:
+                on = agent_flag(st, key)
+                if on:
+                    c = C_RED_INV if key == "agent_allow_reveal" else C_GREEN_INV
+                    self.s(row, vx, " ON  ", curses.color_pair(c)|curses.A_BOLD)
+                else:
+                    self.s(row, vx, " OFF ", curses.color_pair(C_DIM))
+                if key == "agent_allow_reveal" and on:
+                    self.s(row, vx+7, "agents may read raw secret values", curses.color_pair(C_RED))
+                if key == "agent_restrict_commands" and not on:
+                    self.s(row, vx+7, "new tokens may run ANY command", curses.color_pair(C_RED))
+            row += 1
+        row += 1
+        self.s(row, x+2, "─"*(w-6), curses.color_pair(C_DIM))
+        row += 1
+        state = self._agent_state_cache
+        rows = active_token_rows(state) if state is not None else []
+        self.s(row, x+2, f"ACTIVE TOKENS ({len(rows)})", curses.color_pair(C_DIM))
+        row += 1
+        if self._agent_footer_err:
+            self.s(row, x+4, self._agent_footer_err[:w-8], curses.color_pair(C_RED))
+            row += 1
+        elif not rows:
+            self.s(row, x+4, "(none)", curses.color_pair(C_DIM))
+            row += 1
+        h, _ = self.scr.getmaxyx()
+        room = max(1, h - 4 - row - (2 if self.cfg_error else 0))
+        for ti, (name, left, unrestricted) in enumerate(rows):
+            if ti == room - 1 and len(rows) > room:
+                self.s(row, x+4, f"+{len(rows) - ti} more (see AUDIT tab)", curses.color_pair(C_DIM))
+                row += 1
+                break
+            self.s(row, x+4, name[:24], curses.color_pair(C_GREEN))
+            self.s(row, x+30, f"expires in {left}", curses.color_pair(C_DIM))
+            if unrestricted:
+                self.s(row, x+50, "UNRESTRICTED", curses.color_pair(C_RED)|curses.A_BOLD)
+            row += 1
+        self._draw_cfg_error(row+1, x, w)
+
+    def draw_agent_issue(self, row, x, w):
+        st = self._agent_cfg()
+        f = self.agent_issue
+        self.s(row, x+2, "ISSUE UNATTENDED TOKEN", curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        row += 2
+        flagged = flagged_entry_indices(self._entry_index)
+        unattended = agent_flag(st, "agent_unattended")
+        if not unattended or not flagged:
+            why = ("Unattended mode is off. Turn it on in Agent Access first."
+                   if not unattended else
+                   "No entry is flagged for agent access. Edit an entry and set AGENT ACCESS.")
+            self.s(row, x+4, why[:w-8], curses.color_pair(C_YELLOW))
+            row += 2
+            self.s(row, x+4, "[ISSUE] disabled", curses.color_pair(C_DIM))
+            self.s(row, x+24, "[ESC] Back", curses.color_pair(C_DIM))
+            self.zone(row, x+24, 1, 10, "agent_back")
+            self._draw_cfg_error(row+2, x, w)
+            return
+        fields = self._agent_issue_fields(st)
+        cur = fields[min(f["field"], len(fields)-1)]
+        lx, vx = x+4, x+22
+
+        def label(name, text, r):
+            self.s(r, lx, text, curses.color_pair(C_GREEN) if cur == name else curses.color_pair(C_DIM))
+            self.zone(r, x+2, 1, w-4, "agent_issue_field", fields.index(name))
+
+        label("name", "NAME", row)
+        nm = f["name"]
+        self.s(row, vx, (nm or "(empty)")[:w-26], curses.color_pair(C_GREEN) if nm else curses.color_pair(C_DIM))
+        if cur == "name":
+            self.s(row, vx+len(nm[:w-26]), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
+        row += 2
+        label("ttl", "EXPIRES IN", row)
+        ox = vx
+        for k in TTL_KEYS:
+            padded = f" {k} "
+            a = curses.color_pair(C_GREEN_INV)|curses.A_BOLD if f["ttl"] == k else curses.color_pair(C_DIM)
+            self.s(row, ox, padded, a)
+            self.zone(row, ox, 1, len(padded), "agent_issue_ttl", k)
+            ox += len(padded) + 1
+        if cur == "ttl":
+            self.s(row, ox+1, "← →", curses.color_pair(C_DIM))
+        row += 2
+        if "programs" in fields:
+            label("programs", "ALLOWED PROGRAMS", row)
+            pv = f["programs"]
+            shown = pv[-(w-28):] if len(pv) > w-28 else pv
+            self.s(row, vx, shown or "(empty)", curses.color_pair(C_GREEN) if pv else curses.color_pair(C_DIM))
+            if cur == "programs":
+                self.s(row, vx+len(shown), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
+            self.s(row+1, vx, "comma-separated, e.g. psql, curl", curses.color_pair(C_DIM))
+            row += 3
+        else:
+            self.s(row, lx, "UNRESTRICTED: agent may run ANY command with these secrets"[:w-8],
+                   curses.color_pair(C_RED)|curses.A_BOLD)
+            row += 2
+        reveal = "ON" if agent_flag(st, "agent_allow_reveal") else "off"
+        pol = issue_policy(st, None)
+        self.s(row, lx, f"POLICY  raw reveal {reveal} · {pol['rate_limit']} req/min · frozen into the token"[:w-8],
+               curses.color_pair(C_RED) if reveal == "ON" else curses.color_pair(C_DIM))
+        row += 1
+        self.s(row, lx, f"ENTRIES  {len(flagged)} flagged for agent access (read-only)", curses.color_pair(C_DIM))
+        row += 1
+        for n, i in enumerate(flagged):
+            if n == 4 and len(flagged) > 5:
+                self.s(row, lx+2, f"+{len(flagged) - 4} more", curses.color_pair(C_DIM))
+                row += 1
+                break
+            e = self._entry_index[i]
+            self.s(row, lx+2, f"{e.get('system','')} / {e.get('username','')}  [{e.get('env','')}]"[:w-10],
+                   curses.color_pair(C_GREEN))
+            row += 1
+        row += 1
+        if f.get("warnings"):
+            for wmsg in f["warnings"]:
+                self.s(row, lx, f"⚠ {wmsg}"[:w-8], curses.color_pair(C_RED)|curses.A_BOLD)
+                row += 1
+            self.s(row, lx, ("Allows: " + ", ".join(f["resolved"] or []))[:w-8], curses.color_pair(C_RED))
+            row += 1
+            self.s(row, lx, "Press ENTER again to issue anyway.", curses.color_pair(C_RED))
+            row += 2
+        a = curses.color_pair(C_CYAN)|curses.A_BOLD
+        if cur == "issue":
+            a |= curses.A_REVERSE
+        self.s(row, lx, "[ENTER] Issue", a)
+        self.zone(row, lx, 1, 13, "agent_issue_go")
+        self.s(row, x+22, "[ESC] Back", curses.color_pair(C_DIM))
+        self.zone(row, x+22, 1, 10, "agent_back")
+        self._draw_cfg_error(row+2, x, w)
+
+    def draw_agent_token(self, row, x, w):
+        buf = self._agent_token_buf
+        if buf is None:
+            return
+        token = buf.decode("ascii")
+        self.s(row, x+2, "TOKEN ISSUED", curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        row += 1
+        self.s(row, x+4, "Shown once: it is erased from memory when you leave this screen."[:w-8],
+               curses.color_pair(C_RED)|curses.A_BOLD)
+        row += 2
+        for ln in wrap_fixed(token, w-6):  # one line on an 80-col box
+            self.s(row, x+4, ln, curses.color_pair(C_GREEN)|curses.A_BOLD)
+            row += 1
+        row += 1
+        self.s(row, x+4, "CLAUDE CODE SETUP  (press S to copy it whole)", curses.color_pair(C_DIM))
+        row += 1
+        for ln in textwrap.wrap(agent_setup_line(token), w-6, break_on_hyphens=False):
+            self.s(row, x+4, ln, curses.color_pair(C_GREEN))
+            row += 1
+        row += 1
+        self.s(row, x+4, "[C] Copy token", curses.color_pair(C_CYAN)|curses.A_BOLD)
+        self.zone(row, x+4, 1, 14, "agent_token_copy")
+        self.s(row, x+22, "[S] Copy setup line", curses.color_pair(C_CYAN)|curses.A_BOLD)
+        self.zone(row, x+22, 1, 19, "agent_token_copy_setup")
+        self.s(row, x+45, "[ESC] Done", curses.color_pair(C_DIM))
+        self.zone(row, x+45, 1, 10, "agent_token_done")
+        self._draw_cfg_error(row+2, x, w)
+
     # ── Import screen ─────────────────────────────────────────────
     def draw_import(self, y, x, w):
         self.s(y, x + w//2 - 10, "📥 IMPORT CREDENTIALS", curses.color_pair(C_CYAN)|curses.A_BOLD)
@@ -1634,7 +1949,14 @@ class VaultApp:
             "notes_editor": "",
         }
         ht = helps.get(self.mode, "")
-        if self.mode == "config" and self.cfg_mode != "menu":
+        if self.mode == "config" and self.cfg_mode == "agent":
+            ht = (" Type list  ENTER:Save  ESC:Cancel " if self.agent_prog_edit is not None
+                  else " ↑↓:Navigate  ENTER/SPACE:Toggle  ←→:Change  ESC:Back ")
+        elif self.mode == "config" and self.cfg_mode == "agent_issue":
+            ht = " ↑↓:Fields  ←→:Expiry  ENTER:Issue  ESC:Back "
+        elif self.mode == "config" and self.cfg_mode == "agent_token_show":
+            ht = " C:Copy token  S:Copy setup line  ESC/ENTER:Done (token is erased) "
+        elif self.mode == "config" and self.cfg_mode != "menu":
             ht = " TAB/↑↓:Fields  ENTER:Apply  ESC:Cancel "
         self.s(h-1, 0, ht[:w-1], curses.color_pair(C_DIM))
 
@@ -1892,9 +2214,9 @@ class VaultApp:
             if key == curses.KEY_UP:
                 self.cfg_cursor = max(0, self.cfg_cursor-1)
             elif key == curses.KEY_DOWN:
-                self.cfg_cursor = min(6, self.cfg_cursor+1)
+                self.cfg_cursor = min(7, self.cfg_cursor+1)
             elif key == ord("\n"):
-                [self._open_change_pw, self._open_change_path, self._open_export, self._open_import_file, self._open_erase_all, self._open_auto_lock, self._open_theme][self.cfg_cursor]()
+                [self._open_change_pw, self._open_change_path, self._open_export, self._open_import_file, self._open_erase_all, self._open_auto_lock, self._open_theme, self._open_agent][self.cfg_cursor]()
             elif key == 27:
                 self.mode = "tabs"
             elif key in (ord("q"), ord("Q")):
@@ -1999,7 +2321,71 @@ class VaultApp:
                     self.cfg_import_fields[pk] = self.cfg_import_fields[pk][:-1]
                 elif 32 <= key < 127:
                     self.cfg_import_fields[pk] += chr(key)
+        elif self.cfg_mode == "agent":
+            self._handle_agent_input(key)
+        elif self.cfg_mode == "agent_issue":
+            self._handle_agent_issue_input(key)
+        elif self.cfg_mode == "agent_token_show":
+            if key in (ord("c"), ord("C")):
+                self._copy_agent_token()
+            elif key in (ord("s"), ord("S")):
+                self._copy_agent_token(setup=True)
+            elif key in (27, ord("\n")):
+                self._leave_agent_token()
         return None
+
+    def _handle_agent_input(self, key):
+        if self.agent_prog_edit is not None:
+            if key == 27:
+                self.agent_prog_edit = None
+            elif key == ord("\n"):
+                progs = parse_programs(self.agent_prog_edit)
+                self.agent_prog_edit = None
+                self._set_agent_config("agent_default_programs", progs)
+                self.toast("DEFAULT PROGRAMS SAVED")
+            elif key in (127, curses.KEY_BACKSPACE, 8):
+                self.agent_prog_edit = self.agent_prog_edit[:-1]
+            elif 32 <= key < 127 and len(self.agent_prog_edit) < 300:
+                self.agent_prog_edit += chr(key)
+            return
+        if key == 27:
+            self.cfg_mode = "menu"; self.cfg_error = ""
+        elif key == curses.KEY_UP:
+            self.agent_cursor = max(0, self.agent_cursor - 1)
+        elif key == curses.KEY_DOWN:
+            self.agent_cursor = min(len(AGENT_ROWS) - 1, self.agent_cursor + 1)
+        elif key in (ord("\n"), ord(" ")):
+            self._activate_agent_row(self.agent_cursor, 1)
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            if AGENT_ROWS[self.agent_cursor] not in ("agent_default_programs", "issue"):
+                self._activate_agent_row(self.agent_cursor, 1 if key == curses.KEY_RIGHT else -1)
+
+    def _handle_agent_issue_input(self, key):
+        f = self.agent_issue
+        fields = self._agent_issue_fields(self._agent_cfg())
+        f["field"] = min(f["field"], len(fields) - 1)
+        cur = fields[f["field"]]
+        if key == 27:
+            self.cfg_mode = "agent"; self.cfg_error = ""; self.agent_issue = {}
+        elif key == curses.KEY_DOWN:
+            f["field"] = (f["field"] + 1) % len(fields)
+        elif key == curses.KEY_UP:
+            f["field"] = (f["field"] - 1) % len(fields)
+        elif key == ord("\n"):
+            self._apply_agent_issue()
+        elif cur == "ttl" and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            f["ttl"] = cycle_choice(TTL_KEYS, f["ttl"], 1 if key == curses.KEY_RIGHT else -1)
+        elif cur in ("name", "programs"):
+            limit = 40 if cur == "name" else 300
+            if key in (127, curses.KEY_BACKSPACE, 8):
+                f[cur] = f[cur][:-1]
+            elif 32 <= key < 127 and len(f[cur]) < limit:
+                f[cur] += chr(key)
+            else:
+                return
+            if cur == "programs":  # edited: any earlier confirmation no longer applies
+                f["resolved"], f["warnings"] = None, []
+            self.cfg_error = ""
 
     # ── Input: import ─────────────────────────────────────────────
     def handle_import_input(self, key):
@@ -2204,6 +2590,215 @@ class VaultApp:
         self.cfg_mode = "menu"
         self.toast(f"THEME: {self._cfg_theme_choice.upper()}")
 
+    # ── Agent Access actions ───────────────────────────────────────
+    def start_agent_listener(self):
+        """Start the interactive agent socket listener. No-op stub: Task 10 implements it."""
+
+    def stop_agent_listener(self):
+        """Stop the interactive agent socket listener. No-op stub: Task 10 implements it."""
+
+    def _agent_cfg(self) -> dict:
+        return agent_settings(load_config())
+
+    def _set_agent_config(self, key, value):
+        cfg = load_config()
+        cfg[key] = value
+        save_config(cfg)
+
+    def _open_agent(self):
+        self.cfg_mode = "agent"
+        self.cfg_error = ""
+        self.agent_prog_edit = None
+        self._agent_footer_err = ""
+        # Load (never create) the state for the token list: viewing must not
+        # generate a fresh audit keypair as a side effect.
+        if self._agent_state_cache is None and agent_state_path().exists():
+            try:
+                self.agent_state()
+            except Exception:
+                self._agent_footer_err = "agent state unreadable; token list unavailable"
+
+    def _activate_agent_row(self, ri, step):
+        key = AGENT_ROWS[ri]
+        if key == "issue":
+            self._open_agent_issue()
+        elif key == "agent_default_programs":
+            progs = self._agent_cfg().get(key)
+            self.agent_prog_edit = ", ".join(str(p) for p in progs) if isinstance(progs, list) else ""
+        elif key in ("agent_rate_limit", "agent_approval_timeout"):
+            choices = RATE_LIMIT_CHOICES if key == "agent_rate_limit" else TIMEOUT_CHOICES
+            new = cycle_choice(choices, self._agent_cfg().get(key), step)
+            self._set_agent_config(key, new)
+            self.toast(f"{AGENT_ROW_LABELS[key].upper()}: {new}{' REQ/MIN' if key == 'agent_rate_limit' else ' S'}")
+        else:
+            self._toggle_agent_setting(key)
+
+    def _toggle_agent_setting(self, key):
+        new = not agent_flag(self._agent_cfg(), key)
+        self._set_agent_config(key, new)
+        self.cfg_error = ""
+        if key == "agent_interactive":
+            if new:
+                self.start_agent_listener()
+            else:
+                self.stop_agent_listener()
+        if key == "agent_unattended" and not new:
+            self._revoke_all_tokens()
+        else:
+            self.toast(f"{AGENT_ROW_LABELS[key].upper()} {'ON' if new else 'OFF'}")
+
+    def _persist_agent_state_safely(self) -> str:
+        try:
+            self.persist_agent_state()
+        except Exception as e:
+            return f"AGENT STATE NOT SAVED: {e}"
+        return ""
+
+    def _revoke_all_tokens(self):
+        if self._agent_state_cache is None and not agent_state_path().exists():
+            self.toast("0 TOKENS REVOKED")  # nothing was ever issued
+            return
+        try:
+            state = self.agent_state()
+        except Exception as e:
+            self.cfg_error = f"AGENT STATE UNAVAILABLE; TOKENS NOT REVOKED: {e}"
+            return
+        count, err = None, ""
+        try:
+            count = revoke_all(state)
+        except (RevokeError, UnsafePathError, OSError) as e:
+            err = f"REVOKE INCOMPLETE: {e}"
+        finally:
+            perr = self._persist_agent_state_safely()
+        err = err or perr
+        if err:
+            self.cfg_error = err
+        else:
+            self.toast(f"{count} TOKENS REVOKED")
+
+    def _agent_issue_fields(self, settings) -> list:
+        if agent_flag(settings, "agent_restrict_commands"):
+            return ["name", "ttl", "programs", "issue"]
+        return ["name", "ttl", "issue"]
+
+    def _open_agent_issue(self):
+        progs = self._agent_cfg().get("agent_default_programs")
+        self.agent_issue = {
+            "name": "", "ttl": TTL_KEYS[0], "field": 0,
+            "programs": ", ".join(str(p) for p in progs) if isinstance(progs, list) else "",
+            "resolved": None, "warnings": [],
+        }
+        self.cfg_mode = "agent_issue"
+        self.cfg_error = ""
+
+    def _apply_agent_issue(self):
+        st = self._agent_cfg()
+        f = self.agent_issue
+        self.cfg_error = ""
+        if not agent_flag(st, "agent_unattended"):
+            self.cfg_error = "UNATTENDED MODE IS OFF"
+            return
+        idxs = flagged_entry_indices(self._entry_index)
+        if not idxs:
+            self.cfg_error = "NO ENTRIES FLAGGED FOR AGENT ACCESS"
+            return
+        resolved = None
+        if agent_flag(st, "agent_restrict_commands"):
+            resolved = f.get("resolved")
+            if resolved is None:
+                # Resolve once; the confirmed absolute paths are what gets stored.
+                try:
+                    resolved, warnings = resolve_allowlist(parse_programs(f["programs"]))
+                except IssueError as e:
+                    self.cfg_error = f"CANNOT ISSUE: {e}"
+                    return
+                if not resolved:
+                    self.cfg_error = "LIST AT LEAST ONE ALLOWED PROGRAM"
+                    return
+                if warnings:
+                    f["resolved"], f["warnings"] = resolved, warnings
+                    return
+        try:
+            state = self.agent_state()
+        except Exception as e:
+            self.cfg_error = f"AGENT STATE UNAVAILABLE: {e}"
+            return
+        n_before = len(state.get("tokens", []))
+        entries = [self._decrypt_entry(i) for i in idxs]
+        token, err, persist = None, "", True
+        try:
+            token = issue_token(state, f["name"].strip(), f["ttl"], entries, **issue_policy(st, resolved))
+        except IssueError as e:
+            err, persist = f"CANNOT ISSUE: {e}", False  # raised before any change
+        except Exception as e:
+            err = f"CANNOT ISSUE: {e}"
+            if isinstance(e, UnsafePathError) and len(state.get("tokens", [])) > n_before:
+                # Issued but the ISSUED audit record could not be written. The token
+                # string is lost and an unaudited token must not live: revoke it.
+                err = "AUDIT LOG UNAVAILABLE — TOKEN REVOKED, NOT ISSUED"
+                try:
+                    revoke_token(state, state["tokens"][-1]["id"])
+                except RevokeError as re:
+                    err = f"AUDIT LOG UNAVAILABLE; REVOKE INCOMPLETE: {re}"
+                except UnsafePathError:
+                    pass  # the audit log is still unavailable; the bundle is gone
+        finally:
+            entries.clear()
+            del entries
+            if persist:
+                perr = self._persist_agent_state_safely()
+                if perr and token is not None:
+                    # The TUI could never revoke a token it has no record of.
+                    try:
+                        revoke_token(state, state["tokens"][-1]["id"])
+                    except Exception:
+                        pass
+                    token = None
+                    perr += " — TOKEN REVOKED"
+                err = err or perr
+        if err:
+            self.cfg_error = err
+            return
+        self._show_agent_token(token)
+        token = None
+
+    def _show_agent_token(self, token: str):
+        self._wipe_agent_token()
+        self._agent_token_buf = bytearray(token.encode("ascii"))
+        secure_mlock(self._agent_token_buf)
+        self.agent_issue = {}
+        self.cfg_mode = "agent_token_show"
+        self.cfg_error = ""
+
+    def _wipe_agent_token(self):
+        buf = getattr(self, "_agent_token_buf", None)
+        if buf is not None:
+            secure_zero(buf)
+            secure_munlock(buf)
+        self._agent_token_buf = None
+
+    def _leave_agent_token(self):
+        self._wipe_agent_token()
+        self.cfg_mode = "agent"
+        self.cfg_error = ""
+        self.toast("TOKEN ERASED FROM MEMORY")
+
+    def _enforce_token_screen(self):
+        """The token lives only while its screen is showing: wipe it on any exit."""
+        if self._agent_token_buf is not None and not (
+                self.mode == "config" and self.cfg_mode == "agent_token_show"):
+            self._wipe_agent_token()
+
+    def _copy_agent_token(self, setup=False):
+        if self._agent_token_buf is None:
+            return
+        token = self._agent_token_buf.decode("ascii")
+        if copy_to_clipboard(agent_setup_line(token) if setup else token):
+            clear_clipboard_after(30)
+            self.toast("SETUP LINE COPIED (30s)" if setup else "TOKEN COPIED (30s)")
+        else:
+            self.toast("CLIPBOARD FAILED")
+
     def _open_erase_all(self):
         self.cfg_mode = "erase_all"
         self.cfg_erase_pw = ""
@@ -2392,6 +2987,26 @@ class VaultApp:
             self._open_auto_lock()
         elif action == "theme":
             self._open_theme()
+        elif action == "agent":
+            self._open_agent()
+        elif action == "agent_row":
+            self.agent_cursor = data
+            self._activate_agent_row(data, 1)
+        elif action == "agent_issue_field":
+            self.agent_issue["field"] = data
+        elif action == "agent_issue_ttl":
+            self.agent_issue["ttl"] = data
+            self.agent_issue["field"] = 1
+        elif action == "agent_issue_go":
+            self._apply_agent_issue()
+        elif action == "agent_back":
+            self.cfg_mode = "agent"; self.cfg_error = ""; self.agent_issue = {}
+        elif action == "agent_token_copy":
+            self._copy_agent_token()
+        elif action == "agent_token_copy_setup":
+            self._copy_agent_token(setup=True)
+        elif action == "agent_token_done":
+            self._leave_agent_token()
         elif action == "set_auto_lock":
             self.inactivity_timeout = data
         elif action == "cfg_pw_field":
@@ -2477,6 +3092,7 @@ class VaultApp:
                 self.handle_notes_editor_input(key)
             elif self.mode == "password_gen":
                 self.handle_password_gen_input(key)
+            self._enforce_token_screen()
 
             if result == "quit":
                 break
