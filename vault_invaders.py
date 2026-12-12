@@ -710,7 +710,10 @@ class VaultApp:
 
     def _secure_cleanup(self):
         """Zero all sensitive data from memory on lock/quit."""
-        self.stop_agent_listener()  # first: no request may be served past this point
+        try:
+            self.stop_agent_listener()  # first: no request may be served past this point
+        except Exception:
+            pass  # never let it skip the zeroisation below
         self._agent_state_cache = None  # holds the audit private key
         self._wipe_agent_token()
         # Zero session key
@@ -2710,18 +2713,33 @@ class VaultApp:
         forget every request still waiting for the user."""
         srv = getattr(self, "agent_server", None)
         self.agent_server = None
+        drained = []
         if srv is not None:
+            # stop() drops whatever is still in pending: take it first (and
+            # again after, for a put racing stop) so each gets a LOCKED record.
+            drained += self._agent_drain_pending(srv)
             try:
                 srv.stop()
             except Exception:
                 pass
+            drained += self._agent_drain_pending(srv)
         modal = getattr(self, "agent_modal", None)
-        left = ([modal] if modal is not None else []) + list(getattr(self, "agent_queue", []))
+        left = (([modal] if modal is not None else []) + list(getattr(self, "agent_queue", []))
+                + drained)
         self.agent_modal = None
         self.agent_queue = []
         for req in left:
             req.respond({"ok": False, "error": "locked"})  # no-op if already answered
             self._agent_audit_dropped(req, toast=False)
+
+    @staticmethod
+    def _agent_drain_pending(srv) -> list:
+        out = []
+        while True:
+            try:
+                out.append(srv.pending.get_nowait())
+            except queue.Empty:
+                return out
 
     def _agent_list(self, query: str) -> "list[dict]":
         """list_credentials (listener thread): public fields only, audited."""
@@ -2777,13 +2795,26 @@ class VaultApp:
         if req.tool == "run_with_secret":
             if not req.argv or not req.argv[0] or not req.program:
                 return "bad request", "missing command"
-            try:
-                mine = resolve_program(req.argv[0])
-            except (ValueError, OSError):
-                mine = None
-            if mine is None or mine != req.program:  # never trust the client's resolution
+            if not self._agent_program_ok(req):  # never trust the client's resolution
                 return "program mismatch", "program mismatch"
         return None
+
+    @staticmethod
+    def _agent_program_ok(req) -> bool:
+        """Re-resolve argv[0] exactly as the MCP server did (its PATH and cwd)
+        and require the same real, absolute, executable file."""
+        prog, name = req.program, req.argv[0]
+        try:
+            if "/" in name and not os.path.isabs(name):
+                if not req.cwd or not os.path.isabs(req.cwd):
+                    return False
+                name = os.path.join(req.cwd, name)
+            mine = resolve_program(name, path_env=req.path)
+            return (mine is not None and mine == prog and os.path.isabs(prog)
+                    and prog == os.path.realpath(prog) and os.path.isfile(prog)
+                    and os.access(prog, os.X_OK))
+        except (ValueError, OSError, TypeError):
+            return False
 
     def _agent_lookup(self, req) -> "tuple[dict | None, str | None]":
         """({field: value} for the requested fields, None) or (None, error)."""
@@ -2815,6 +2846,7 @@ class VaultApp:
             decision = agent_audit.ALLOWED_ONCE  # raw reveal is never granted for a session
         bad = self._agent_precheck(req, self._agent_cfg())
         if bad:
+            self.toast(f"AI ▸ {_safe_text(req.client)[:24]} DENIED: {_safe_text(bad[1])}")
             return self._agent_reject(req, *bad)
         values, err = self._agent_lookup(req)
         if err:
@@ -2894,8 +2926,9 @@ class VaultApp:
             if settings is None:
                 settings = self._agent_cfg()
             bad = self._agent_precheck(req, settings)
-            if bad:
-                self._agent_reject(req, *bad)  # never shown: it could not be allowed
+            if bad:  # never shown: it could not be allowed
+                self.toast(f"AI ▸ {_safe_text(req.client)[:24]} DENIED: {_safe_text(bad[1])}")
+                self._agent_reject(req, *bad)  # an audit failure toast wins
             elif req.pre_approved:
                 self._agent_decide(req, agent_audit.ALLOWED_SESSION)
             else:

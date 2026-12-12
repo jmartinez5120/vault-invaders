@@ -145,8 +145,16 @@ class InteractiveBackend:
               argv: "list[str] | None", program: "str | None",
               ctx: "dict | None" = None) -> "dict[str, str]":
         # ctx is unused: interactive decisions are audited by the TUI.
-        resp = self._call({"op": "fetch", "tool": tool, "entry": entry, "fields": fields,
-                           "argv": argv, "program": program})
+        msg = {"op": "fetch", "tool": tool, "entry": entry, "fields": fields,
+               "argv": argv, "program": program}
+        if argv is not None:
+            # Lets the TUI re-resolve argv[0] exactly as we did (same PATH and cwd).
+            msg["path"] = os.environ.get("PATH", os.defpath)
+            try:
+                msg["cwd"] = os.getcwd()
+            except OSError:
+                pass  # cwd deleted: the TUI then refuses relative program paths
+        resp = self._call(msg)
         values = resp.get("fields")
         if not isinstance(values, dict):
             raise AccessDenied("vault connection lost")

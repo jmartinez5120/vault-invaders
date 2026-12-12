@@ -232,6 +232,7 @@ def test_interactive_run_sends_resolved_program_and_reuses_connection(vi_home):
         assert req.argv == ["printenv", "PGPASSWORD"] and req.fields == ["password"]
         assert req.program == os.path.realpath(req.program) and req.program.endswith("printenv")
         assert req.entry == {"system": "pg", "username": "u", "env": "PROD"}
+        assert req.path == os.environ.get("PATH", os.defpath) and req.cwd == os.getcwd()
         # list goes over the same connection and only public keys come back
         assert tool_list_credentials("claude") == [{"system": "pg", "username": "u", "env": "", "tag": ""}]
         _answer(srv, {"ok": True, "fields": {"password": "s3cret-val"}}, seen)

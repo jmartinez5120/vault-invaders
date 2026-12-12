@@ -189,6 +189,11 @@ def test_fetch_before_hello_is_refused(server, sockdir):
     {**FETCH, "argv": "psql"},
     {**FETCH, "program": 7},
     {**FETCH, "tool": None},
+    {**FETCH, "path": 5},
+    {**FETCH, "path": "x" * 8193},
+    {**FETCH, "cwd": 5},
+    {**FETCH, "cwd": "relative/dir"},
+    {**FETCH, "cwd": "/" + "a" * 4096},
 ])
 def test_wrong_types_get_bad_request(server, sockdir, bad):
     srv = server()
@@ -435,3 +440,18 @@ def test_stop_closes_never_reading_client(sockdir, monkeypatch):
         t.join(0.5 + 2)
     assert not any(t.is_alive() for t in threads)
     c.close()
+
+
+def test_fetch_carries_path_and_cwd(server, sockdir):
+    srv = server()
+    c = connect(sockdir / "s", "t", 1)
+    send_msg(c, {**FETCH, "path": "/usr/bin:/bin", "cwd": "/tmp"})
+    req = srv.pending.get(timeout=2)
+    assert req.path == "/usr/bin:/bin" and req.cwd == "/tmp"
+    req.respond({"ok": False, "error": "denied"})
+    assert recv_msg(c) == {"ok": False, "error": "denied"}
+    send_msg(c, FETCH)  # both optional
+    req = srv.pending.get(timeout=2)
+    assert req.path is None and req.cwd is None
+    req.respond({"ok": False, "error": "denied"})
+    recv_msg(c)

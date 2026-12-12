@@ -24,8 +24,14 @@ class FakeServer:
     def grant(self, req):
         self.granted.append(req)
 
-    def stop(self):
+    def stop(self):  # like AgentSocketServer.stop: answers and drops queued requests
         self.stopped = True
+        while True:
+            try:
+                r = self.pending.get_nowait()
+            except queue.Empty:
+                break
+            r._resolve({"ok": False, "error": "locked"}, cancel=True)
 
 
 def _make_app(vi, vi_home, monkeypatch, entries, cfg=None):
@@ -77,11 +83,12 @@ def app_two_envs(vi_home, monkeypatch, audit_priv):
 
 
 def _req(tool="run_with_secret", fields=("password",), entry=None,
-         argv=("printenv", "X"), program=PRINTENV, created=None):
+         argv=("printenv", "X"), program=PRINTENV, created=None, path=None, cwd=None):
     return AgentRequest(conn_id=1, client="claude-code", pid=4821, tool=tool,
                         entry=dict(entry or {"system": "db", "username": "u"}),
                         fields=list(fields), argv=list(argv) if argv is not None else None,
-                        program=program, created=time.time() if created is None else created)
+                        program=program, created=time.time() if created is None else created,
+                        path=path, cwd=cwd)
 
 
 @pytest.fixture
@@ -382,3 +389,84 @@ def test_second_listener_toasts_already_running(vi_home, monkeypatch, audit_priv
         assert b.toast_msg == "AGENT LISTENER ALREADY RUNNING IN ANOTHER WINDOW"
     finally:
         a.stop_agent_listener()
+
+
+# ---- fix round 1: exact program check (server PATH/cwd) ---------------------
+
+@pytest.fixture
+def tooldir(tmp_path):
+    d = tmp_path / "bin"
+    d.mkdir()
+    t = d / "mytool-vi"
+    t.write_text("#!/bin/sh\nexit 0\n")
+    t.chmod(0o755)
+    return d
+
+
+def test_bare_name_resolved_with_server_path_reaches_modal(app, tooldir):
+    import os
+    prog = os.path.realpath(tooldir / "mytool-vi")
+    r = _req(argv=["mytool-vi"], program=prog, path=str(tooldir))
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    assert app.agent_modal is r and r.response is None
+
+
+def test_relative_path_resolved_against_server_cwd(app, tooldir, audit_priv):
+    import os
+    from vi_agent.audit import ALLOWED_ONCE
+    prog = os.path.realpath(tooldir / "mytool-vi")
+    r = _req(argv=["./mytool-vi"], program=prog, cwd=str(tooldir))
+    assert app.resolve_agent_request(r, ALLOWED_ONCE)["ok"] is True
+
+
+def test_relative_path_without_cwd_denied(app, tooldir):
+    import os
+    from vi_agent.audit import ALLOWED_ONCE
+    prog = os.path.realpath(tooldir / "mytool-vi")
+    r = _req(argv=["./mytool-vi"], program=prog)
+    resp = app.resolve_agent_request(r, ALLOWED_ONCE)
+    assert resp == {"ok": False, "error": "program mismatch"}
+
+
+def test_mismatch_denied_with_toast(app, tooldir, audit_priv):
+    from vi_agent.audit import DENIED
+    r = _req(argv=["printenv"], program=PRINTENV, path=str(tooldir))  # not on that PATH
+    app.agent_server.pending.put(r)
+    app._agent_pump()
+    assert app.agent_modal is None and r.response == {"ok": False, "error": "program mismatch"}
+    assert app.toast_msg == "AI ▸ claude-code DENIED: program mismatch"
+    assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+def test_non_absolute_program_denied(app, tooldir):
+    from vi_agent.audit import ALLOWED_ONCE
+    r = _req(argv=["mytool-vi"], program="mytool-vi", path=str(tooldir))
+    assert app.resolve_agent_request(r, ALLOWED_ONCE)["error"] == "program mismatch"
+
+
+def test_reveal_disabled_denial_toasts(app, req_get_secret):
+    app.agent_server.pending.put(req_get_secret)
+    app._agent_pump()
+    assert app.toast_msg == "AI ▸ claude-code DENIED: raw reveal disabled"
+
+
+def test_stop_audits_requests_still_in_pending(app, audit_priv):
+    from vi_agent.audit import LOCKED
+    srv = app.agent_server
+    r = _req()
+    srv.pending.put(r)  # arrived after the last pump
+    app.stop_agent_listener()
+    assert r.response == {"ok": False, "error": "locked"}
+    assert [x["decision"] for x in _records(audit_priv)] == [LOCKED]
+
+
+def test_secure_cleanup_zeroes_even_if_stop_fails(app, monkeypatch):
+    key = app._session_key
+    pw = app._master_pw_buf
+    def boom():
+        raise RuntimeError("x")
+    monkeypatch.setattr(app, "stop_agent_listener", boom)
+    app._secure_cleanup()
+    assert bytes(key) == b"\x00" * len(key) and bytes(pw) == b"\x00" * len(pw)
+    assert app.master_pw == "" and app._encrypted_entries == []

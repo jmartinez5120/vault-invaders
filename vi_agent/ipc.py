@@ -27,6 +27,8 @@ MAX_CONNECTIONS = 8
 CONNECT_TIMEOUT = 5.0
 SEND_TIMEOUT = 5.0  # a client that stops reading is dropped after this
 PRE_APPROVED_WAIT = 5
+MAX_PATH_ENV = 8192
+MAX_CWD = 4096
 _POLL = 0.2
 
 _BAD = {"ok": False, "error": "bad request"}
@@ -125,6 +127,8 @@ class AgentRequest:
     program: "str | None"
     created: float
     pre_approved: bool = False
+    path: "str | None" = None   # the MCP server's PATH (to re-resolve argv[0] exactly)
+    cwd: "str | None" = None    # the MCP server's working directory (absolute)
     response: "dict | None" = None
     event: threading.Event = field(default_factory=threading.Event)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -181,10 +185,17 @@ def _parse_fetch(msg: dict) -> "tuple | None":
         return None
     if program is not None and not isinstance(program, str):
         return None
+    path, cwd = msg.get("path"), msg.get("cwd")
+    if path is not None and (not isinstance(path, str) or len(path) > MAX_PATH_ENV):
+        return None
+    if cwd is not None and (not isinstance(cwd, str) or len(cwd) > MAX_CWD
+                            or not os.path.isabs(cwd)):
+        return None
     clean = {"system": system, "username": username}
     if env is not None:
         clean["env"] = env
-    return tool, clean, list(fields), (list(argv) if argv is not None else None), program
+    return (tool, clean, list(fields), (list(argv) if argv is not None else None), program,
+            path, cwd)
 
 
 # ---- server ----------------------------------------------------------------
@@ -416,7 +427,8 @@ class AgentSocketServer:
             return self._fetch(cid, conn, client, pid, *parsed)
         return dict(_BAD)
 
-    def _fetch(self, cid, conn, client, pid, tool, entry, fields, argv, program) -> dict:
+    def _fetch(self, cid, conn, client, pid, tool, entry, fields, argv, program,
+               path=None, cwd=None) -> dict:
         with self._lock:
             allowed = self._limiter.allow(cid)
         if not allowed:
@@ -424,7 +436,8 @@ class AgentSocketServer:
                               "tool": tool, "entry": dict(entry)})
             return dict(_RATE)
         req = AgentRequest(conn_id=cid, client=client, pid=pid, tool=tool, entry=entry,
-                           fields=fields, argv=argv, program=program, created=time.time())
+                           fields=fields, argv=argv, program=program, created=time.time(),
+                           path=path, cwd=cwd)
         with self._lock:
             if self._stopped:
                 return dict(_LOCKED)
