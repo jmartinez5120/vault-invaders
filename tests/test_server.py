@@ -209,7 +209,7 @@ def _answer(srv, resp, seen=None):
 
 def test_interactive_denied_surfaces(vi_home):
     ensure_agent_dir()
-    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
     threading.Thread(target=lambda: srv.pending.get(timeout=5).respond({"ok": False, "error": "denied"}), daemon=True).start()
     with pytest.raises(AccessDenied, match="denied"):
         tool_run_with_secret("t", "pg", "u", ["true"], {"X": "password"})
@@ -218,7 +218,7 @@ def test_interactive_denied_surfaces(vi_home):
 
 def test_interactive_run_sends_resolved_program_and_reuses_connection(vi_home):
     ensure_agent_dir()
-    srv = AgentSocketServer(socket_path(), lambda q: [{"system": "pg", "username": "u",
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [{"system": "pg", "username": "u",
                                                         "env": "", "tag": "", "password": "x"}], 5, 10)
     srv.start()
     try:
@@ -244,7 +244,7 @@ def test_interactive_run_sends_resolved_program_and_reuses_connection(vi_home):
 
 def test_interactive_get_secret_forwarded(vi_home):
     ensure_agent_dir()
-    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
     try:
         seen = []
         _answer(srv, {"ok": True, "fields": {"password": "pw"}}, seen)
@@ -257,10 +257,10 @@ def test_interactive_get_secret_forwarded(vi_home):
 def test_interactive_reconnects_after_server_restart(vi_home, monkeypatch):
     monkeypatch.delenv("VAULT_INVADERS_TOKEN", raising=False)
     ensure_agent_dir()
-    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
     assert tool_list_credentials("t") == []
     srv.stop()
-    srv = AgentSocketServer(socket_path(), lambda q: [{"system": "a", "username": "b"}], 5, 10)
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [{"system": "a", "username": "b"}], 5, 10)
     srv.start()
     try:
         assert tool_list_credentials("t") == [{"system": "a", "username": "b", "env": "", "tag": ""}]
@@ -307,7 +307,7 @@ def test_token_redacted_even_if_child_obtains_it(monkeypatch):
 def test_interactive_token_not_leaked_to_child(vi_home, monkeypatch):
     monkeypatch.setenv("VAULT_INVADERS_TOKEN", "vit_0123456789abcdef_SECRETSECRETSECRET")
     ensure_agent_dir()
-    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
     try:
         _answer(srv, {"ok": True, "fields": {"password": "pw-123"}})
         r = tool_run_with_secret("t", "pg", "u", ["printenv"], {"X": "password"})

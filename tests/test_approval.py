@@ -354,8 +354,11 @@ def test_stop_listener_drops_modal_and_queue(app, audit_priv):
 
 def test_agent_list_audited(app, audit_priv):
     from vi_agent.audit import LISTED
-    assert app._agent_list("d") == [{"system": "db", "username": "u", "env": "PROD", "tag": ""}]
-    assert _records(audit_priv)[-1]["decision"] == LISTED
+    assert app._agent_list("d", "claude-code", 4242) == [
+        {"system": "db", "username": "u", "env": "PROD", "tag": ""}]
+    rec = _records(audit_priv)[-1]
+    assert rec["decision"] == LISTED
+    assert rec["client"] == "claude-code" and rec["pid"] == 4242
 
 
 # ---- listener lifecycle (real socket) --------------------------------------

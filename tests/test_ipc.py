@@ -37,7 +37,7 @@ FETCH = {"op": "fetch", "tool": "get_secret", "entry": {"system": "x", "username
 # ---- brief tests -----------------------------------------------------------
 
 def test_list_and_approve_roundtrip(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [{"system": "pg"}], approval_timeout=5, rate_limit=10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [{"system": "pg"}], approval_timeout=5, rate_limit=10); srv.start()
     c = connect(sockdir / "s", "test", 1)
     send_msg(c, {"op": "list", "query": ""}); assert recv_msg(c)["items"] == [{"system": "pg"}]
     send_msg(c, {"op": "fetch", "tool": "run_with_secret", "entry": {"system": "pg", "username": "a"}, "fields": ["password"], "argv": ["psql"], "program": "/x/psql"})
@@ -50,14 +50,14 @@ def test_list_and_approve_roundtrip(sockdir):
 
 
 def test_timeout_reply(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], approval_timeout=1, rate_limit=10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], approval_timeout=1, rate_limit=10); srv.start()
     c = connect(sockdir / "s", "t", 1)
     send_msg(c, {"op": "fetch", "tool": "get_secret", "entry": {"system": "x", "username": "y"}, "fields": ["password"], "argv": None, "program": None})
     assert recv_msg(c) == {"ok": False, "error": "timeout"}; srv.stop()
 
 
 def test_stop_resolves_pending_as_locked(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], approval_timeout=30, rate_limit=10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], approval_timeout=30, rate_limit=10); srv.start()
     c = connect(sockdir / "s", "t", 1)
     send_msg(c, {"op": "fetch", "tool": "get_secret", "entry": {"system": "x", "username": "y"}, "fields": ["password"], "argv": None, "program": None})
     srv.pending.get(timeout=2); srv.stop()
@@ -67,23 +67,23 @@ def test_stop_resolves_pending_as_locked(sockdir):
 
 def test_start_removes_stale_socket(sockdir):
     s = socket.socket(socket.AF_UNIX); s.bind(str(sockdir / "s")); s.close()
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10); srv.start()
     assert connect(sockdir / "s", "t", 1) is not None; srv.stop()
 
 
 def test_second_server_refused(sockdir):
-    a = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10); a.start()
-    with pytest.raises(AlreadyRunning): AgentSocketServer(sockdir / "s", lambda q: [], 5, 10).start()
+    a = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10); a.start()
+    with pytest.raises(AlreadyRunning): AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10).start()
     a.stop()
 
 
 def test_wrong_uid_rejected(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10, uid=os.getuid() + 1); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10, uid=os.getuid() + 1); srv.start()
     assert connect(sockdir / "s", "t", 1) is None; srv.stop()
 
 
 def test_rate_limited(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], approval_timeout=1, rate_limit=1); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], approval_timeout=1, rate_limit=1); srv.start()
     c = connect(sockdir / "s", "t", 1)
     msg = {"op": "fetch", "tool": "get_secret", "entry": {"system": "x", "username": "y"}, "fields": ["password"], "argv": None, "program": None}
     send_msg(c, msg); srv.pending.get(timeout=2).respond({"ok": False, "error": "denied"}); recv_msg(c)
@@ -92,7 +92,7 @@ def test_rate_limited(sockdir):
 
 
 def test_socket_mode(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10); srv.start()
     assert stat.S_IMODE(os.stat(sockdir / "s").st_mode) == 0o600; srv.stop()
 
 
@@ -105,7 +105,7 @@ def server(sockdir):
     def make(**kw):
         kw.setdefault("approval_timeout", 5)
         kw.setdefault("rate_limit", 100)
-        srv = AgentSocketServer(sockdir / "s", kw.pop("list_fn", lambda q: []), **kw)
+        srv = AgentSocketServer(sockdir / "s", kw.pop("list_fn", lambda q, c, p: []), **kw)
         srv.start(); started.append(srv)
         return srv
     yield make
@@ -217,8 +217,17 @@ def test_bad_hello_refused(server, sockdir):
         s.close()
 
 
+def test_list_fn_receives_client_and_pid(server, sockdir):
+    seen = []
+    server(list_fn=lambda q, client, pid: seen.append((q, client, pid)) or [])
+    c = connect(sockdir / "s", "claude-code", 4242)
+    send_msg(c, {"op": "list", "query": "db"})
+    assert recv_msg(c) == {"ok": True, "items": []}
+    assert seen == [("db", "claude-code", 4242)]
+
+
 def test_list_fn_exception_does_not_kill_connection(server, sockdir):
-    def boom(q):
+    def boom(q, c, p):
         raise RuntimeError("x")
     server(list_fn=boom)
     c = connect(sockdir / "s", "t", 1)
@@ -335,7 +344,7 @@ def test_refuses_non_socket_at_path(sockdir):
     p = sockdir / "s"
     p.write_text("keep me")
     with pytest.raises(UnsafePathError):
-        AgentSocketServer(p, lambda q: [], 5, 10).start()
+        AgentSocketServer(p, lambda q, c, p: [], 5, 10).start()
     assert p.read_text() == "keep me"
 
 
@@ -343,28 +352,28 @@ def test_refuses_symlink_at_path(sockdir):
     target = sockdir / "t"; target.write_text("x")
     (sockdir / "s").symlink_to(target)
     with pytest.raises(UnsafePathError):
-        AgentSocketServer(sockdir / "s", lambda q: [], 5, 10).start()
+        AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10).start()
     assert (sockdir / "s").is_symlink() and target.read_text() == "x"
 
 
 def test_refuses_fifo_and_dir_at_path(sockdir):
     os.mkfifo(sockdir / "s")
     with pytest.raises(UnsafePathError):
-        AgentSocketServer(sockdir / "s", lambda q: [], 5, 10).start()
+        AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10).start()
     os.unlink(sockdir / "s"); (sockdir / "s").mkdir()
     with pytest.raises(UnsafePathError):
-        AgentSocketServer(sockdir / "s", lambda q: [], 5, 10).start()
+        AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10).start()
 
 
 def test_refuses_group_accessible_parent(sockdir):
     d = sockdir / "open"; d.mkdir(); d.chmod(0o755)
     with pytest.raises(UnsafePathError):
-        AgentSocketServer(d / "s", lambda q: [], 5, 10).start()
+        AgentSocketServer(d / "s", lambda q, c, p: [], 5, 10).start()
 
 
 def test_default_socket_path_creates_private_agent_dir(vi_home):
     from vi_agent.paths import socket_path
-    srv = AgentSocketServer(socket_path(), lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(socket_path(), lambda q, c, p: [], 5, 10); srv.start()
     try:
         assert stat.S_IMODE(os.stat(vi_home).st_mode) == 0o700
         assert connect(socket_path(), "t", 1) is not None
@@ -374,14 +383,14 @@ def test_default_socket_path_creates_private_agent_dir(vi_home):
 
 
 def test_stop_does_not_unlink_replaced_file(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10); srv.start()
     os.unlink(sockdir / "s"); (sockdir / "s").write_text("other")
     srv.stop()
     assert (sockdir / "s").read_text() == "other"
 
 
 def test_stop_without_start_and_twice(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10)
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10)
     srv.stop(); srv.stop()
 
 
@@ -397,7 +406,7 @@ def test_stop_closes_idle_connections_and_clears_grants(server, sockdir):
 
 
 def test_stop_unblocks_accept_thread(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], 5, 10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], 5, 10); srv.start()
     t = srv._accept_thread
     srv.stop()
     t.join(GUARD)
@@ -429,7 +438,7 @@ def test_stop_closes_never_reading_client(sockdir, monkeypatch):
     import vi_agent.ipc as ipc
     monkeypatch.setattr(ipc, "SEND_TIMEOUT", 0.5, raising=False)
     big = [{"system": "s" * 1000, "username": str(i)} for i in range(900)]  # ~0.9 MB reply
-    srv = AgentSocketServer(sockdir / "s", lambda q: big, 5, 10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: big, 5, 10); srv.start()
     c = connect(sockdir / "s", "t", 1)
     send_msg(c, {"op": "list", "query": ""})  # ...and never read the reply
     time.sleep(0.3)  # let the server block in sendall
@@ -460,7 +469,7 @@ def test_fetch_carries_path_and_cwd(server, sockdir):
 # ---- Task 11: session grant revocation ------------------------------------
 
 def test_revoke_grant(sockdir):
-    srv = AgentSocketServer(sockdir / "s", lambda q: [], approval_timeout=5, rate_limit=10); srv.start()
+    srv = AgentSocketServer(sockdir / "s", lambda q, c, p: [], approval_timeout=5, rate_limit=10); srv.start()
     try:
         c = connect(sockdir / "s", "t", 1)
         send_msg(c, FETCH); r = srv.pending.get(timeout=2)

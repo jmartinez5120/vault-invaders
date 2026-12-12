@@ -2901,10 +2901,11 @@ class VaultApp:
             except queue.Empty:
                 return out
 
-    def _agent_list(self, query: str) -> "list[dict]":
+    def _agent_list(self, query: str, client: str, pid: int) -> "list[dict]":
         """list_credentials (listener thread): public fields only, audited."""
         items = list_matching(list(self._entry_index), query)
         if not self._agent_audit({"decision": agent_audit.LISTED, "mode": "interactive",
+                                  "client": client, "pid": pid,
                                   "query": query, "count": len(items)}):
             raise RuntimeError("audit log unavailable")  # client gets "internal"
         return items

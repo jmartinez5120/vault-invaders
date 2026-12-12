@@ -201,7 +201,7 @@ def _parse_fetch(msg: dict) -> "tuple | None":
 # ---- server ----------------------------------------------------------------
 
 class AgentSocketServer:
-    def __init__(self, path: Path, list_fn: Callable[[str], "list[dict]"],
+    def __init__(self, path: Path, list_fn: Callable[[str, str, int], "list[dict]"],
                  approval_timeout: int, rate_limit: int, uid: "int | None" = None):
         self.path = Path(path)
         self.list_fn = list_fn
@@ -428,7 +428,7 @@ class AgentSocketServer:
             if not isinstance(q, str):
                 return dict(_BAD)
             try:
-                return {"ok": True, "items": list(self.list_fn(q))}
+                return {"ok": True, "items": list(self.list_fn(q, client, pid))}
             except Exception:
                 return {"ok": False, "error": "internal"}
         if op == "fetch":
