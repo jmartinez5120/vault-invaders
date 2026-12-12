@@ -226,3 +226,43 @@ def test_append_symlink_refused(vi_home, tmp_path):
     with pytest.raises(UnsafePathError):
         _run_guarded(lambda: append({"decision": DENIED}))
     assert not (tmp_path / "x").exists()
+
+
+# ---- Task 11: rotating a broken log ----------------------------------------
+
+def test_rotate_log_archives_and_starts_fresh(vi_home):
+    from vi_agent.audit import LOG_ROTATED, rotate_log
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED}); append({"decision": DENIED})
+    name = rotate_log(now=1700000000)
+    assert name == "audit.log.1700000000.broken"
+    assert not audit_log_path().exists()
+    archived = audit_log_path().with_name(name)
+    assert len(archived.read_bytes().splitlines()) == 2
+    assert stat.S_IMODE(archived.stat().st_mode) == 0o600
+    assert rotate_log(now=1700000000) == ""  # nothing left to rotate
+    append({"decision": LOG_ROTATED})
+    r = read_all(priv, expected_head=(0, ""))
+    assert [x["decision"] for x in r.records] == ["log-rotated"] and r.broken_at is None
+
+
+def test_rotate_log_never_clobbers_an_archive(vi_home):
+    from vi_agent.audit import rotate_log
+    _, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    assert rotate_log(now=5) == "audit.log.5.broken"
+    append({"decision": DENIED})
+    second = rotate_log(now=5)
+    assert second != "audit.log.5.broken" and second.startswith("audit.log.5.")
+    assert audit_log_path().with_name("audit.log.5.broken").exists()
+
+
+def test_rotate_log_symlink_moves_link_not_target(vi_home, tmp_path):
+    from vi_agent.audit import rotate_log
+    ensure_agent_dir()
+    target = tmp_path / "victim"; target.write_text("keep")
+    audit_log_path().symlink_to(target)
+    name = rotate_log(now=7)
+    assert audit_log_path().with_name(name).is_symlink()
+    assert not os.path.lexists(audit_log_path())
+    assert target.read_text() == "keep"

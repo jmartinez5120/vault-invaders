@@ -324,8 +324,17 @@ class AgentSocketServer:
 
     def grant(self, req: AgentRequest) -> None:
         with self._lock:
-            if not self._stopped:
+            if not self._stopped and req.conn_id in self._conns:
                 self._grants.add(grant_key(req))
+
+    def revoke_grant(self, key: tuple) -> None:
+        """Forget a session grant; the next matching request asks the user again."""
+        with self._lock:
+            self._grants.discard(key)
+
+    def grants_snapshot(self) -> "list[tuple]":
+        with self._lock:
+            return sorted(self._grants, key=repr)
 
     # -- connections --
 
@@ -369,6 +378,8 @@ class AgentSocketServer:
         with self._lock:
             self._conns.pop(cid, None)
             self._threads.pop(cid, None)
+            # Grants are per connection: a closed one's can never be used again.
+            self._grants = {g for g in self._grants if g[0] != cid}
             mine = [r for r in self._outstanding if r.conn_id == cid]
         for r in mine:
             r._resolve(dict(_LOCKED), cancel=True)

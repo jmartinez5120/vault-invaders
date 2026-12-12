@@ -38,6 +38,7 @@ COMPLETED = "completed"
 LISTED = "listed"
 REVOKED = "revoked"
 ISSUED = "issued"
+LOG_ROTATED = "log-rotated"
 
 GENESIS = "0" * 64
 _INFO = b"vault-invaders-audit-v1"
@@ -207,3 +208,32 @@ def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> Aud
         if len(lines) < count or (count > 0 and _sha(lines[count - 1]) != h):
             tripwire = "log truncated or replaced"
     return AuditReadResult(records, len(records), prev, broken, tripwire)
+
+
+def rotate_log(now: "float | None" = None) -> str:
+    """Move audit.log aside as ``audit.log.<unix_ts>.broken`` so a new chain can
+    start. Renames the path itself (a symlink or other non-regular file is moved,
+    never followed) and never overwrites an earlier archive. Returns the archive's
+    file name, or "" when there was no log."""
+    ensure_agent_dir()
+    src = audit_log_path()
+    if not os.path.lexists(src):
+        return ""
+    stem = f"{src.name}.{int(time.time() if now is None else now)}"
+    for n in range(1000):
+        dst = src.with_name(f"{stem}.broken" if n == 0 else f"{stem}.{n}.broken")
+        if os.path.lexists(dst):
+            continue
+        try:
+            # link + unlink refuses an existing destination (rename would clobber it)
+            os.link(src, dst, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError:
+            if os.path.lexists(dst):
+                continue
+            os.rename(src, dst)  # e.g. a directory: cannot be hard-linked
+            return dst.name
+        os.unlink(src)
+        return dst.name
+    raise OSError("too many archived audit logs")

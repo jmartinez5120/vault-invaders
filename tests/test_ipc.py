@@ -455,3 +455,35 @@ def test_fetch_carries_path_and_cwd(server, sockdir):
     assert req.path is None and req.cwd is None
     req.respond({"ok": False, "error": "denied"})
     recv_msg(c)
+
+
+# ---- Task 11: session grant revocation ------------------------------------
+
+def test_revoke_grant(sockdir):
+    srv = AgentSocketServer(sockdir / "s", lambda q: [], approval_timeout=5, rate_limit=10); srv.start()
+    try:
+        c = connect(sockdir / "s", "t", 1)
+        send_msg(c, FETCH); r = srv.pending.get(timeout=2)
+        r.respond({"ok": True, "fields": {}}); srv.grant(r); recv_msg(c)
+        assert srv.grants_snapshot() == [grant_key(r)]
+        srv.revoke_grant(grant_key(r))
+        assert srv.grants_snapshot() == []
+        send_msg(c, FETCH); r2 = srv.pending.get(timeout=2)
+        assert not r2.pre_approved
+        r2.respond({"ok": False, "error": "denied"}); recv_msg(c)
+        srv.revoke_grant(grant_key(r))  # unknown key: no error
+    finally:
+        srv.stop()
+
+
+def test_grants_dropped_when_connection_closes(server, sockdir):
+    srv = server()
+    c = connect(sockdir / "s", "t", 1)
+    send_msg(c, FETCH); r = srv.pending.get(timeout=2)
+    r.respond({"ok": True, "fields": {}}); srv.grant(r); recv_msg(c)
+    assert srv.grants_snapshot() == [grant_key(r)]
+    c.close()
+    deadline = time.monotonic() + GUARD
+    while srv.grants_snapshot() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert srv.grants_snapshot() == []  # a dead connection's grants can never be used

@@ -384,6 +384,152 @@ def wrap_fixed(text: str, width: int) -> "list[str]":
     width = max(1, width)
     return [text[i:i + width] for i in range(0, len(text), width)] or [""]
 
+# ── Audit view helpers (pure; records come from the decrypted audit log) ──
+# Records are untrusted: anyone holding audit.pub can append a well-formed one,
+# so every field may be any JSON type and is sanitised before it is drawn.
+AUDIT_DENIED_CLASS = frozenset({
+    agent_audit.DENIED, agent_audit.TIMEOUT, agent_audit.RATE_LIMITED,
+    agent_audit.NOT_ALLOWED, agent_audit.EXPIRED, agent_audit.INVALID_TOKEN,
+    agent_audit.LOCKED})
+AUDIT_ALLOWED_CLASS = frozenset({agent_audit.ALLOWED_ONCE, agent_audit.ALLOWED_SESSION})
+AUDIT_DIM_CLASS = frozenset({agent_audit.LISTED, agent_audit.COMPLETED})
+# Bookkeeping, not agent requests: not counted as "requests today".
+AUDIT_NOT_REQUESTS = frozenset({agent_audit.COMPLETED, agent_audit.ISSUED,
+                                agent_audit.REVOKED, agent_audit.LOG_ROTATED})
+AUDIT_MODES = ["interactive", "unattended"]
+
+def _rec_str(rec: dict, key: str) -> str:
+    v = rec.get(key)
+    return "" if v is None else str(v)
+
+def _rec_ts(rec: dict) -> "float | None":
+    v = rec.get("ts")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return None
+    return float(v)
+
+def filter_audit(records: "list[dict]", agent: "str | None", entry: "str | None",
+                 decision: "str | None", mode: "str | None") -> "list[dict]":
+    """Records matching every given filter; entry is a case-insensitive
+    substring of the record's system."""
+    needle = (entry or "").lower()
+    out = []
+    for r in records:
+        if agent is not None and _rec_str(r, "client") != agent:
+            continue
+        if needle and needle not in _rec_str(r, "system").lower():
+            continue
+        if decision is not None and _rec_str(r, "decision") != decision:
+            continue
+        if mode is not None and _rec_str(r, "mode") != mode:
+            continue
+        out.append(r)
+    return out
+
+def audit_summary(records: "list[dict]", now: float) -> str:
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    agents = {_rec_str(r, "client") for r in records if _rec_str(r, "client")}
+    today = [r for r in records
+             if (_rec_ts(r) or -1) >= midnight and _rec_str(r, "decision") not in AUDIT_NOT_REQUESTS]
+    denied = sum(1 for r in today if _rec_str(r, "decision") in AUDIT_DENIED_CLASS)
+    return f"{len(agents)} agents · {len(today)} requests today · {denied} denied"
+
+def decision_class(decision) -> str:
+    """'allowed' (green), 'denied' (red), 'dim' or 'other'."""
+    d = "" if decision is None else str(decision)
+    if d in AUDIT_ALLOWED_CLASS:
+        return "allowed"
+    if d in AUDIT_DENIED_CLASS:
+        return "denied"
+    if d in AUDIT_DIM_CLASS:
+        return "dim"
+    return "other"
+
+def _audit_time(rec: dict) -> str:
+    ts = _rec_ts(rec)
+    if ts is None:
+        return "??-?? ??:??:??"
+    try:
+        return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
+    except (OverflowError, OSError, ValueError):
+        return "??-?? ??:??:??"
+
+def _audit_target(rec: dict) -> str:
+    t = f"{_rec_str(rec, 'system')}/{_rec_str(rec, 'username')}".strip("/")
+    if rec.get("env") is not None:
+        t += f" [{_rec_str(rec, 'env')}]"
+    return t
+
+def audit_row(rec: dict) -> str:
+    """One event-list line: time, agent, entry, tool, decision (sanitised)."""
+    return _safe_text(f"{_audit_time(rec)}  {ellipsize(_rec_str(rec, 'client') or '-', 18):<18}  "
+                      f"{ellipsize(_audit_target(rec) or '-', 28):<28}  "
+                      f"{ellipsize(_rec_str(rec, 'tool') or '-', 16):<16}  "
+                      f"{_rec_str(rec, 'decision')}")
+
+_RACE_KEYS = ("client", "pid", "tool", "system", "username", "env", "argv", "program")
+
+def lost_race(records: "list[dict]", i: int) -> bool:
+    """True when records[i] is an approval immediately followed by a timeout
+    for the same request: the approval lost the race and nothing was sent."""
+    if not 0 <= i < len(records) - 1:
+        return False
+    a, b = records[i], records[i + 1]
+    return (_rec_str(a, "decision") in AUDIT_ALLOWED_CLASS
+            and _rec_str(b, "decision") == agent_audit.TIMEOUT
+            and all(a.get(k) == b.get(k) for k in _RACE_KEYS))
+
+def audit_detail_lines(rec: dict, lost: bool) -> "list[str]":
+    """Every field of a record as 'key: value' lines (sanitised, unwrapped)."""
+    lines = []
+    for k in rec:
+        v = rec[k]
+        if k == "ts" and _rec_ts(rec) is not None:
+            shown = f"{_audit_time(rec)}  ({v})"
+        elif k == "argv" and isinstance(v, list) and all(isinstance(a, str) for a in v):
+            shown = shlex.join(v)
+        elif isinstance(v, (dict, list)):
+            shown = json.dumps(v, ensure_ascii=False)
+        else:
+            shown = "" if v is None else str(v)
+        label = "client (unverified)" if k == "client" else str(k)
+        lines.append(_safe_text(f"{label}: {shown}"))
+    if lost:
+        lines.append("")
+        lines.append("Note: the approval lost the race to the timeout recorded right after it;"
+                     " nothing was sent to the agent.")
+    return lines
+
+def audit_banners(result) -> "list[str]":
+    """Separate alarms for a broken chain and for the head tripwire."""
+    out = []
+    if result.broken_at is not None:
+        out.append(f"⚠ AUDIT LOG TAMPERED AT ENTRY {result.broken_at + 1}")
+    if result.tripwire:
+        extra = "" if result.tripwire == "log truncated or replaced" else f" ({_safe_text(result.tripwire)})"
+        out.append(f"⚠ AUDIT LOG TRUNCATED OR REPLACED{extra}")
+    return out
+
+def audit_token_rows(state: dict, now: "float | None" = None) -> "list[dict]":
+    """Tokens panel rows: id, name, status, expiry, entries, programs."""
+    now = time.time() if now is None else now
+    rows = []
+    for r in state.get("tokens", []):
+        status = token_status(r, now)
+        exp = r.get("expires", 0)
+        expiry = (f"in {format_countdown(exp - now)}" if status == "active"
+                  else time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)))
+        ents = ", ".join(f"{e.get('system', '')}/{e.get('username', '')}"
+                         + (f" [{e['env']}]" if e.get("env") else "")
+                         for e in r.get("entries", []))
+        progs = r.get("allowed_programs")
+        rows.append({"id": r.get("id"), "name": _safe_text(r.get("name", "")), "status": status,
+                     "expiry": expiry, "entries": _safe_text(ents) or "-",
+                     "programs": "UNRESTRICTED" if progs is None
+                     else _safe_text(", ".join(os.path.basename(p) for p in progs))})
+    return rows
+
 def save_vault(entries: list, password: str):
     vp = get_vault_path()
     vp.write_bytes(encrypt_vault(entries, password))
@@ -552,7 +698,7 @@ class Stars:
 # ═══════════════════════════════════════════════════════════════════════
 # TUI App
 # ═══════════════════════════════════════════════════════════════════════
-TABS = ["⌕ Credentials", "+ Add New", "📥 Import", "⚙ Config"]
+TABS = ["⌕ Credentials", "+ Add New", "📥 Import", "⚙ Config", "🛡 Audit"]
 TAGS = ["WORK", "PERSONAL", "FINANCE", "SERVER", "SOCIAL"]
 TAG_COLORS = {"WORK": C_CYAN_INV, "PERSONAL": C_GREEN_INV, "FINANCE": C_YELLOW_INV,
               "SERVER": C_RED_INV, "SOCIAL": C_MAGENTA}
@@ -626,6 +772,8 @@ class VaultApp:
         self.agent_modal = None          # AgentRequest shown in the modal
         self._agent_modal_since = 0.0    # monotonic time the modal appeared
         self._agent_timeout = AGENT_DEFAULTS["agent_approval_timeout"]
+        # AUDIT tab (decrypted metadata only; cleared on lock)
+        self.audit_view = None
         # Import state
         self.import_buffer = ""
         self.import_error = ""
@@ -715,6 +863,7 @@ class VaultApp:
         except Exception:
             pass  # never let it skip the zeroisation below
         self._agent_state_cache = None  # holds the audit private key
+        self.audit_view = None          # decrypted audit records
         self._wipe_agent_token()
         # Zero session key
         if hasattr(self, '_session_key'):
@@ -2032,6 +2181,8 @@ class VaultApp:
             ht = " C:Copy token  S:Copy setup line  ESC/ENTER:Done (token is erased) "
         elif self.mode == "config" and self.cfg_mode != "menu":
             ht = " TAB/↑↓:Fields  ENTER:Apply  ESC:Cancel "
+        elif self.mode == "audit" and self.audit_view is not None:
+            ht = self._audit_help()
         self.s(h-1, 0, ht[:w-1], curses.color_pair(C_DIM))
 
     # ── Main draw ───────────────────────────────────────────────────
@@ -2086,6 +2237,13 @@ class VaultApp:
                 self.s(cy+4, w//2-14, "Press ENTER to configure", curses.color_pair(C_DIM))
                 self.s(cy+2, w//2-3, "⚙ ⚙ ⚙", curses.color_pair(C_CYAN))
 
+        elif self.tab == 4:
+            if self.mode == "audit" and self.audit_view is not None:
+                self.draw_audit(cy, 1, max(10, w-2))
+            else:
+                self.s(cy+4, w//2-12, "Press ENTER to view audit", curses.color_pair(C_DIM))
+                self.s(cy+2, w//2-3, "🛡 🛡 🛡", curses.color_pair(C_CYAN))
+
         self.draw_toast()
         if self.mode == "confirm_delete":
             self.draw_confirm()
@@ -2128,6 +2286,8 @@ class VaultApp:
             self.mode = "config"
             self.cfg_mode = "menu"
             self.cfg_error = ""
+        elif self.tab == 4:
+            self._open_audit(reset_panel=True)
 
     def handle_list_input(self, key):
         items = self.filtered()
@@ -3275,6 +3435,430 @@ class VaultApp:
             self.toast(f"IMPORTED {count} CREDENTIALS")
 
     # ── Mouse ───────────────────────────────────────────────────────
+    # ── AUDIT tab ───────────────────────────────────────────────────
+    # Keys (events panel): ↑↓ move, ENTER detail, a/d/m cycle agent/decision/
+    # mode, / edit entry filter, t Tokens, s Sessions, A acknowledge a tamper
+    # alarm (uppercase only, behind a Y/N confirmation), L lock, ESC tab bar.
+    # Tab/Shift-Tab stay global (they switch tabs from every audit panel).
+    def _open_audit(self, reset_panel: bool = False):
+        """(Re)load the audit log. Needs the private key from the agent state,
+        so the first open costs one Argon2 derivation. Never creates state."""
+        old = getattr(self, "audit_view", None) or {}
+        v = {"panel": "events", "result": None, "empty": False, "banners": [], "error": "",
+             "agent": None, "entry": "", "decision": None, "mode": None, "entry_edit": None,
+             "cursor": 0, "scroll": 0, "detail_scroll": 0, "tok_cursor": 0, "sess_cursor": 0,
+             "confirm": None}
+        for k in ("agent", "entry", "decision", "mode"):
+            if k in old:
+                v[k] = old[k]
+        if not reset_panel:
+            for k in ("panel", "cursor", "scroll", "detail_scroll", "tok_cursor", "sess_cursor"):
+                if k in old:
+                    v[k] = old[k]
+        self.audit_view = v
+        self.mode = "audit"
+        if self._agent_state_cache is None and not os.path.lexists(agent_state_path()):
+            v["empty"] = True  # agent access never used: no keys, nothing to read
+            return
+        try:
+            state = self.agent_state()
+            priv = base64.b64decode(state["audit_private_key"])
+        except Exception as e:
+            v["error"] = f"AGENT STATE UNAVAILABLE: {e}"
+            return
+        head = state.get("audit_head")
+        count = head.get("count") if isinstance(head, dict) else None
+        hsh = head.get("hash") if isinstance(head, dict) else None
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0 \
+                or not isinstance(hsh, str):
+            count, hsh = 0, ""
+        res = agent_audit.read_all(priv, expected_head=(count, hsh))
+        v["result"] = res
+        v["banners"] = audit_banners(res)
+        if res.broken_at is None and not res.tripwire:
+            new = {"count": res.line_count, "hash": res.head if res.line_count else ""}
+            if new != head:
+                state["audit_head"] = new
+                v["error"] = self._persist_agent_state_safely()
+        self._audit_clamp()
+
+    def _audit_records(self) -> list:
+        v = self.audit_view
+        return list(v["result"].records) if v and v["result"] is not None else []
+
+    def _audit_visible_indexed(self) -> "list[tuple[int, dict]]":
+        """(chronological index, record) after filters, newest first."""
+        v = self.audit_view
+        recs = self._audit_records()
+        keep = {id(r) for r in filter_audit(recs, v["agent"], v["entry"], v["decision"], v["mode"])}
+        return [(i, r) for i, r in reversed(list(enumerate(recs))) if id(r) in keep]
+
+    def _audit_visible(self) -> "list[dict]":
+        return [r for _, r in self._audit_visible_indexed()]
+
+    def _audit_choices(self, key: str) -> list:
+        if key == "mode":
+            return [None] + AUDIT_MODES
+        field = "client" if key == "agent" else "decision"
+        return [None] + sorted({_rec_str(r, field) for r in self._audit_records()
+                                if _rec_str(r, field)})
+
+    def _audit_clamp(self):
+        v = self.audit_view
+        n = len(self._audit_visible_indexed())
+        v["cursor"] = max(0, min(v["cursor"], n - 1))
+        st = self._agent_state_cache
+        nt = len(st.get("tokens", [])) if isinstance(st, dict) else 0
+        v["tok_cursor"] = max(0, min(v["tok_cursor"], nt - 1))
+        ng = len(self._audit_grants() or [])
+        v["sess_cursor"] = max(0, min(v["sess_cursor"], ng - 1))
+
+    def _audit_grants(self) -> "list[tuple] | None":
+        """Current session grants, or None when no listener is running."""
+        srv = getattr(self, "agent_server", None)
+        return None if srv is None else srv.grants_snapshot()
+
+    def _audit_token_rows(self) -> list:
+        st = self._agent_state_cache
+        return audit_token_rows(st) if isinstance(st, dict) else []
+
+    def _audit_rotate(self):
+        """Acknowledge a tamper alarm: archive the log, restart the chain."""
+        v = self.audit_view
+        try:
+            state = self.agent_state()
+        except Exception as e:
+            v["error"] = f"AGENT STATE UNAVAILABLE: {e}"
+            return
+        try:
+            name = agent_audit.rotate_log()
+        except (UnsafePathError, OSError) as e:
+            v["error"] = f"LOG NOT ROTATED: {e}"
+            return
+        state["audit_head"] = {"count": 0, "hash": ""}
+        perr = self._persist_agent_state_safely()
+        reason = (f"previous log archived as {name}" if name
+                  else "previous log was missing; new log started")
+        aok = self._agent_audit({"decision": agent_audit.LOG_ROTATED, "reason": reason})
+        self._open_audit()
+        err = perr or ("" if aok else "AUDIT LOG UNAVAILABLE: rotation record not written")
+        if err:
+            self.audit_view["error"] = err
+        else:
+            self.toast("AUDIT LOG ROTATED")
+
+    def _audit_revoke_token(self, token_id: str):
+        v = self.audit_view
+        try:
+            state = self.agent_state()
+        except Exception as e:
+            v["error"] = f"AGENT STATE UNAVAILABLE; TOKEN NOT REVOKED: {e}"
+            return
+        err = ""
+        try:
+            revoke_token(state, token_id)
+        except (RevokeError, UnsafePathError, OSError) as e:
+            err = f"REVOKE INCOMPLETE: {e}"
+        finally:
+            perr = self._persist_agent_state_safely()
+        self._open_audit()  # shows the "revoked" record
+        err = err or perr
+        if err:
+            self.audit_view["error"] = err
+        else:
+            self.toast("TOKEN REVOKED")
+
+    def _audit_revoke_grant(self, key: tuple):
+        srv = getattr(self, "agent_server", None)
+        if srv is None:
+            self.audit_view["error"] = "NO LISTENER RUNNING: NO SESSION GRANTS"
+            return
+        srv.revoke_grant(key)
+        self._audit_clamp()
+        self.toast("SESSION GRANT REVOKED")
+
+    def handle_audit_input(self, key):
+        v = self.audit_view
+        if v is None:
+            self._open_audit(reset_panel=True)
+            return None
+        if v["confirm"] is not None:
+            what = v["confirm"]
+            if key in (ord("y"), ord("Y")):
+                v["confirm"] = None
+                if what[0] == "rotate":
+                    self._audit_rotate()
+                elif what[0] == "revoke":
+                    self._audit_revoke_token(what[1])
+            elif key in (ord("n"), ord("N"), 27):
+                v["confirm"] = None
+            return None
+        if v["entry_edit"] is not None:
+            if key == 27:
+                v["entry_edit"] = None
+            elif key == ord("\n"):
+                v["entry"], v["entry_edit"] = v["entry_edit"], None
+                v["cursor"] = v["scroll"] = 0
+            elif key in (127, curses.KEY_BACKSPACE, 8):
+                v["entry_edit"] = v["entry_edit"][:-1]
+            elif 32 <= key < 127 and len(v["entry_edit"]) < 64:
+                v["entry_edit"] += chr(key)
+            return None
+        if key in (ord("l"), ord("L")):
+            return "lock"
+        if key == ord("A") and v["banners"]:
+            v["confirm"] = ("rotate",)
+            return None
+        v["error"] = ""  # any other key dismisses the last error
+        panel = v["panel"]
+        if panel == "events":
+            n = len(self._audit_visible_indexed())
+            if key == 27:
+                self.mode = "tabs"
+            elif key == curses.KEY_UP:
+                v["cursor"] = max(0, v["cursor"] - 1)
+            elif key == curses.KEY_DOWN:
+                v["cursor"] = max(0, min(n - 1, v["cursor"] + 1))
+            elif key == curses.KEY_PPAGE:
+                v["cursor"] = max(0, v["cursor"] - 10)
+            elif key == curses.KEY_NPAGE:
+                v["cursor"] = max(0, min(n - 1, v["cursor"] + 10))
+            elif key == ord("\n") and n:
+                v["panel"], v["detail_scroll"] = "detail", 0
+            elif key in (ord("a"), ord("d"), ord("m")):
+                name = {ord("a"): "agent", ord("d"): "decision", ord("m"): "mode"}[key]
+                v[name] = cycle_choice(self._audit_choices(name), v[name], 1)
+                v["cursor"] = v["scroll"] = 0
+            elif key == ord("/"):
+                v["entry_edit"] = v["entry"]
+            elif key in (ord("t"), ord("T")):
+                v["panel"] = "tokens"
+            elif key in (ord("s"), ord("S")):
+                v["panel"] = "sessions"
+        elif panel == "detail":
+            if key in (27, ord("\n"), 127, curses.KEY_BACKSPACE, 8):
+                v["panel"] = "events"
+            elif key == curses.KEY_UP:
+                v["detail_scroll"] = max(0, v["detail_scroll"] - 1)
+            elif key == curses.KEY_DOWN:
+                v["detail_scroll"] += 1
+        elif panel == "tokens":
+            rows = self._audit_token_rows()
+            if key == 27:
+                v["panel"] = "events"
+            elif key in (ord("s"), ord("S")):
+                v["panel"] = "sessions"
+            elif key == curses.KEY_UP:
+                v["tok_cursor"] = max(0, v["tok_cursor"] - 1)
+            elif key == curses.KEY_DOWN:
+                v["tok_cursor"] = max(0, min(len(rows) - 1, v["tok_cursor"] + 1))
+            elif key in (ord("r"), ord("R")) and rows:
+                row = rows[min(v["tok_cursor"], len(rows) - 1)]
+                if row["status"] == "revoked":
+                    self.toast("ALREADY REVOKED")
+                else:
+                    v["confirm"] = ("revoke", row["id"], row["name"])
+        elif panel == "sessions":
+            grants = self._audit_grants() or []
+            if key == 27:
+                v["panel"] = "events"
+            elif key in (ord("t"), ord("T")):
+                v["panel"] = "tokens"
+            elif key == curses.KEY_UP:
+                v["sess_cursor"] = max(0, v["sess_cursor"] - 1)
+            elif key == curses.KEY_DOWN:
+                v["sess_cursor"] = max(0, min(len(grants) - 1, v["sess_cursor"] + 1))
+            elif key in (ord("r"), ord("R")) and grants:
+                self._audit_revoke_grant(grants[min(v["sess_cursor"], len(grants) - 1)])
+        return None
+
+    def _audit_help(self) -> str:
+        v = self.audit_view
+        if v["confirm"] is not None:
+            return " Y:Confirm  N/ESC:Cancel "
+        if v["entry_edit"] is not None:
+            return " Type entry filter  ENTER:Apply  ESC:Cancel "
+        ack = "  A:Acknowledge & new log" if v["banners"] else ""
+        return {
+            "events": " ↑↓:Move  ENTER:Detail  a:Agent d:Decision m:Mode /:Entry  t:Tokens s:Sessions"
+                      + ack + "  ESC:Tab Bar ",
+            "detail": " ↑↓:Scroll  ESC/ENTER:Back" + ack + " ",
+            "tokens": " ↑↓:Move  r:Revoke  s:Sessions  ESC:Events" + ack + " ",
+            "sessions": " ↑↓:Move  r:Revoke grant  t:Tokens  ESC:Events" + ack + " ",
+        }.get(v["panel"], "")
+
+    def draw_audit(self, y, x, w):
+        v = self.audit_view
+        h, _ = self.scr.getmaxyx()
+        bottom = h - 3  # last usable row (toast at h-2, help at h-1)
+        red_b = curses.color_pair(C_RED) | curses.A_BOLD
+        dim, green = curses.color_pair(C_DIM), curses.color_pair(C_GREEN)
+        cyan = curses.color_pair(C_CYAN) | curses.A_BOLD
+        tw = max(1, w - 2)
+        row = y
+        title = "🛡 AUDIT TRAIL"
+        self.s(row, x + 1, title, curses.color_pair(C_YELLOW) | curses.A_BOLD)
+        recs = self._audit_records()
+        if v["result"] is not None:
+            self.s(row, x + 17, ellipsize(audit_summary(recs, time.time()), max(1, w - 18)), dim)
+        row += 1
+        for b in v["banners"]:
+            self.s(row, x + 1, ellipsize(b, tw), red_b | curses.A_REVERSE)
+            row += 1
+        if v["banners"]:
+            ack = "[A] Acknowledge & start new log (archives the current file)"
+            self.s(row, x + 1, ellipsize(ack, tw), red_b)
+            self.zone(row, x + 1, 1, min(tw, len(ack)), "audit_ack")
+            row += 1
+        if v["error"]:
+            self.s(row, x + 1, ellipsize(_safe_text(v["error"]), tw), red_b)
+            row += 1
+        if v["confirm"] is not None:
+            c = v["confirm"]
+            q = ("Archive the audit log and start a new one? [Y] Yes  [N] No" if c[0] == "rotate"
+                 else f"Revoke token '{c[2]}'? Agents using it stop working. [Y] Yes  [N] No")
+            self.s(row, x + 1, ellipsize(_safe_text(q), tw), red_b | curses.A_REVERSE)
+            row += 1
+        # filter row
+        def fv(val):
+            return "all" if val is None else _safe_text(val)
+        ent = v["entry_edit"] if v["entry_edit"] is not None else v["entry"]
+        filt = (f"[a] agent: {ellipsize(fv(v['agent']), 16)}   [d] decision: {fv(v['decision'])}   "
+                f"[m] mode: {fv(v['mode'])}   [/] entry: {_safe_text(ent) or 'all'}")
+        if v["entry_edit"] is not None:
+            filt += "█"
+        self.s(row, x + 1, ellipsize(filt, tw), green if v["entry_edit"] is not None else dim)
+        row += 1
+        # panel selector
+        px = x + 1
+        for name, label in (("events", " EVENTS "), ("tokens", " [t] TOKENS "),
+                            ("sessions", " [s] SESSIONS ")):
+            active = v["panel"] == name or (name == "events" and v["panel"] == "detail")
+            a = curses.color_pair(C_GREEN_INV) | curses.A_BOLD if active else dim
+            self.s(row, px, label, a)
+            self.zone(row, px, 1, len(label), "audit_panel", name)
+            px += len(label) + 1
+        row += 1
+        self.s(row, x, "─" * max(0, w), dim)
+        row += 1
+        room = max(0, bottom - row + 1)
+        if room <= 0:
+            return
+        panel = v["panel"]
+        if panel == "events":
+            self._draw_audit_events(row, x, w, room)
+        elif panel == "detail":
+            self._draw_audit_detail(row, x, w, room)
+        elif panel == "tokens":
+            self._draw_audit_tokens(row, x, w, room)
+        elif panel == "sessions":
+            self._draw_audit_sessions(row, x, w, room)
+
+    def _draw_audit_events(self, row, x, w, room):
+        v = self.audit_view
+        dim = curses.color_pair(C_DIM)
+        tw = max(1, w - 2)
+        if v["empty"] or (v["result"] is not None and not v["result"].records):
+            self.s(row, x + 1, "No agent activity yet", dim)
+            return
+        vis = self._audit_visible_indexed()
+        if not vis:
+            self.s(row, x + 1, "No events match these filters", dim)
+            return
+        hdr = f"{'TIME':<14}  {'AGENT (unverified)':<18}  {'ENTRY':<28}  {'TOOL':<16}  DECISION"
+        self.s(row, x + 1, ellipsize(hdr, tw), dim | curses.A_BOLD)
+        row += 1
+        room -= 1
+        if room <= 0:
+            return
+        v["cursor"] = max(0, min(v["cursor"], len(vis) - 1))
+        if v["cursor"] < v["scroll"]:
+            v["scroll"] = v["cursor"]
+        elif v["cursor"] >= v["scroll"] + room:
+            v["scroll"] = v["cursor"] - room + 1
+        colors = {"allowed": curses.color_pair(C_GREEN), "denied": curses.color_pair(C_RED),
+                  "dim": dim, "other": curses.color_pair(C_CYAN)}
+        for n, (_, rec) in enumerate(vis[v["scroll"]:v["scroll"] + room]):
+            idx = v["scroll"] + n
+            attr = colors[decision_class(rec.get("decision"))]
+            if idx == v["cursor"]:
+                attr |= curses.A_REVERSE | curses.A_BOLD
+            self.s(row + n, x + 1, ellipsize(audit_row(rec), tw), attr)
+            self.zone(row + n, x + 1, 1, tw, "audit_row", idx)
+
+    def _draw_audit_detail(self, row, x, w, room):
+        v = self.audit_view
+        vis = self._audit_visible_indexed()
+        if not vis:
+            v["panel"] = "events"
+            return
+        i, rec = vis[max(0, min(v["cursor"], len(vis) - 1))]
+        lines = []
+        for ln in audit_detail_lines(rec, lost_race(self._audit_records(), i)):
+            lines += wrap_fixed(ln, max(1, w - 4))
+        v["detail_scroll"] = max(0, min(v["detail_scroll"], len(lines) - room))
+        for n, ln in enumerate(lines[v["detail_scroll"]:v["detail_scroll"] + room]):
+            attr = (curses.color_pair(C_YELLOW) if ln.startswith(("Note:", "nothing"))
+                    else curses.color_pair(C_GREEN))
+            self.s(row + n, x + 2, ln, attr)
+
+    def _draw_audit_tokens(self, row, x, w, room):
+        v = self.audit_view
+        dim = curses.color_pair(C_DIM)
+        tw = max(1, w - 2)
+        rows = self._audit_token_rows()
+        if not rows:
+            self.s(row, x + 1, "No tokens issued", dim)
+            return
+        hdr = f"{'NAME':<20}  {'STATUS':<8}  {'EXPIRES':<17}  PROGRAMS"
+        self.s(row, x + 1, ellipsize(hdr, tw), dim | curses.A_BOLD)
+        row += 1
+        per = 2  # two lines per token
+        fit = max(1, (room - 1) // per)
+        cur = max(0, min(v["tok_cursor"], len(rows) - 1))
+        start = max(0, cur - fit + 1)
+        for n, r in enumerate(rows[start:start + fit]):
+            sel = start + n == cur
+            st_attr = {"active": curses.color_pair(C_GREEN), "expired": dim,
+                       "revoked": curses.color_pair(C_RED)}[r["status"]]
+            base = st_attr | (curses.A_REVERSE | curses.A_BOLD if sel else 0)
+            line = f"{ellipsize(r['name'], 20):<20}  {r['status']:<8}  {r['expiry']:<17}  "
+            self.s(row, x + 1, ellipsize(line, tw), base)
+            px = x + 1 + len(line)
+            if px < x + w - 1:
+                pa = (curses.color_pair(C_RED) | curses.A_BOLD if r["programs"] == "UNRESTRICTED"
+                      else curses.color_pair(C_GREEN))
+                self.s(row, px, ellipsize(r["programs"], max(1, x + w - 1 - px)), pa)
+            self.s(row + 1, x + 3, ellipsize(f"entries: {r['entries']}", max(1, tw - 2)), dim)
+            row += per
+
+    def _draw_audit_sessions(self, row, x, w, room):
+        v = self.audit_view
+        dim = curses.color_pair(C_DIM)
+        tw = max(1, w - 2)
+        grants = self._audit_grants()
+        if grants is None:
+            self.s(row, x + 1, ellipsize("Interactive listener is not running: no session grants.", tw), dim)
+            return
+        if not grants:
+            self.s(row, x + 1, "No session grants", dim)
+            return
+        hdr = f"{'CONN':<6}  {'ENTRY':<32}  {'TOOL':<16}  PROGRAM"
+        self.s(row, x + 1, ellipsize(hdr, tw), dim | curses.A_BOLD)
+        row += 1
+        fit = max(1, room - 1)
+        cur = max(0, min(v["sess_cursor"], len(grants) - 1))
+        start = max(0, cur - fit + 1)
+        for n, g in enumerate(grants[start:start + fit]):
+            cid, system, user, env, tool, program = (list(g) + [None] * 6)[:6]
+            ent = f"{system}/{user}" + (f" [{env}]" if env else "")
+            line = _safe_text(f"#{cid!s:<5}  {ellipsize(str(ent), 32):<32}  "
+                              f"{ellipsize(str(tool), 16):<16}  {program or '-'}")
+            attr = curses.color_pair(C_GREEN)
+            if start + n == cur:
+                attr |= curses.A_REVERSE | curses.A_BOLD
+            self.s(row + n, x + 1, ellipsize(line, tw), attr)
+
     def handle_mouse(self, my, mx):
         for zy, zx, zh, zw, action, data in reversed(self.click_zones):
             if zy <= my < zy+zh and zx <= mx < zx+zw:
@@ -3408,6 +3992,16 @@ class VaultApp:
             self.import_preview = None; self.import_error = ""
         elif action == "refresh":
             self._refresh_vault()
+        elif action == "audit_panel" and self.audit_view is not None:
+            self.mode = "audit"
+            self.audit_view.update(panel=data, confirm=None, entry_edit=None)
+        elif action == "audit_row" and self.audit_view is not None:
+            self.mode = "audit"
+            self.audit_view.update(cursor=data, panel="detail", detail_scroll=0,
+                                   confirm=None, entry_edit=None)
+        elif action == "audit_ack" and self.audit_view is not None:
+            self.mode = "audit"
+            self.audit_view.update(confirm=("rotate",), entry_edit=None)
         return None
 
     # ── Main loop ───────────────────────────────────────────────────
@@ -3487,6 +4081,8 @@ class VaultApp:
                 result = self.handle_config_input(key)
             elif self.mode == "import":
                 result = self.handle_import_input(key)
+            elif self.mode == "audit":
+                result = self.handle_audit_input(key)
             elif self.mode == "notes_editor":
                 self.handle_notes_editor_input(key)
             elif self.mode == "password_gen":
