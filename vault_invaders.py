@@ -38,6 +38,7 @@ import string
 import textwrap
 from pathlib import Path
 
+from vi_agent.bundle import bundle_path
 from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir
 from vi_agent.tokens import (
     TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
@@ -1615,7 +1616,7 @@ class VaultApp:
     # ── Agent Access screens ─────────────────────────────────────
     def _draw_cfg_error(self, row, x, w):
         if self.cfg_error:
-            for i, ln in enumerate(wrap_fixed(f"⚠ {self.cfg_error}", w-8)[:2]):
+            for i, ln in enumerate(wrap_fixed(f"⚠ {self.cfg_error}", w-8)[:3]):
                 self.s(row+i, x+4, ln, curses.color_pair(C_RED)|curses.A_BOLD)
 
     def draw_agent_settings(self, row, x, w):
@@ -1677,7 +1678,7 @@ class VaultApp:
             self.s(row, x+4, "(none)", curses.color_pair(C_DIM))
             row += 1
         h, _ = self.scr.getmaxyx()
-        room = max(1, h - 4 - row - (2 if self.cfg_error else 0))
+        room = max(1, h - 4 - row - (4 if self.cfg_error else 0))
         for ti, (name, left, unrestricted) in enumerate(rows):
             if ti == room - 1 and len(rows) > room:
                 self.s(row, x+4, f"+{len(rows) - ti} more (see AUDIT tab)", curses.color_pair(C_DIM))
@@ -2731,17 +2732,9 @@ class VaultApp:
         except IssueError as e:
             err, persist = f"CANNOT ISSUE: {e}", False  # raised before any change
         except Exception as e:
-            err = f"CANNOT ISSUE: {e}"
-            if isinstance(e, UnsafePathError) and len(state.get("tokens", [])) > n_before:
-                # Issued but the ISSUED audit record could not be written. The token
-                # string is lost and an unaudited token must not live: revoke it.
-                err = "AUDIT LOG UNAVAILABLE — TOKEN REVOKED, NOT ISSUED"
-                try:
-                    revoke_token(state, state["tokens"][-1]["id"])
-                except RevokeError as re:
-                    err = f"AUDIT LOG UNAVAILABLE; REVOKE INCOMPLETE: {re}"
-                except UnsafePathError:
-                    pass  # the audit log is still unavailable; the bundle is gone
+            # A record was appended but no token came back (the ISSUED audit
+            # failed): the token string is lost and must not stay live.
+            err = self._revoke_new_token(state, n_before) or f"CANNOT ISSUE: {e}"
         finally:
             entries.clear()
             del entries
@@ -2749,18 +2742,31 @@ class VaultApp:
                 perr = self._persist_agent_state_safely()
                 if perr and token is not None:
                     # The TUI could never revoke a token it has no record of.
-                    try:
-                        revoke_token(state, state["tokens"][-1]["id"])
-                    except Exception:
-                        pass
                     token = None
-                    perr += " — TOKEN REVOKED"
-                err = err or perr
+                    perr = self._revoke_new_token(state, n_before, perr) or perr
+                if perr:  # state not saved is the more dangerous: show it first
+                    err = f"{perr} | {err}" if err else perr
         if err:
             self.cfg_error = err
             return
         self._show_agent_token(token)
         token = None
+
+    def _revoke_new_token(self, state: dict, n_before: int,
+                          why: str = "AUDIT LOG UNAVAILABLE") -> "str | None":
+        """Revoke the record issue_token appended at index n_before, if any.
+        Returns the message to show, or None when no record was appended."""
+        tokens = state.get("tokens", [])
+        if len(tokens) <= n_before:
+            return None
+        rec = tokens[n_before]
+        try:
+            revoke_token(state, rec["id"])
+        except Exception:
+            pass  # judged below by whether the bundle is really gone
+        if os.path.lexists(bundle_path(rec["id"])):
+            return f"{why} — REVOKE INCOMPLETE, TOKEN {rec.get('name', '')} MAY BE LIVE"
+        return f"{why} — TOKEN REVOKED, NOT ISSUED"
 
     def _show_agent_token(self, token: str):
         self._wipe_agent_token()

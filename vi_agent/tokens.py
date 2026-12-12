@@ -31,13 +31,13 @@ def resolve_allowlist(programs: "list[str]") -> "tuple[list[str], list[str]]":
     return resolved, warnings
 
 
-def _audit(decision: str, token_id: str, name: str, note: str = "") -> "UnsafePathError | None":
-    """Attempt an audit append; return (not raise) an UnsafePathError so callers
-    can finish their real work first."""
+def _audit(decision: str, token_id: str, name: str, note: str = "") -> "OSError | UnsafePathError | None":
+    """Attempt an audit append; return (not raise) any audit failure (hostile
+    path or I/O error such as ENOSPC) so callers can finish their real work first."""
     try:
         audit.append({"decision": decision, "token_id": token_id,
                       "reason": f"token '{name}'{note}", "mode": "unattended"})
-    except UnsafePathError as e:
+    except (UnsafePathError, OSError) as e:
         return e
     return None
 
@@ -71,7 +71,7 @@ def issue_token(state: dict, name: str, ttl: str, entries: "list[dict]",
         "allowed_programs": allowed, "allow_reveal": allow_reveal,
         "rate_limit": rate_limit, "revoked": False,
     })
-    err = _audit(audit.ISSUED, token_id, name)
+    err = _audit(audit.ISSUED, token_id, name, " (UNRESTRICTED)" if allowed is None else "")
     if err:
         raise err
     return token

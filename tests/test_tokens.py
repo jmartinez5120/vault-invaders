@@ -70,7 +70,8 @@ def test_audit_records(vi_home):
     revoke_token(st, st["tokens"][0]["id"])
     recs = read_all(priv).records
     assert [r["decision"] for r in recs] == [audit.ISSUED, audit.REVOKED]
-    assert all(r["mode"] == "unattended" and r["reason"] == "token 'bot'" for r in recs)
+    assert all(r["mode"] == "unattended" for r in recs)
+    assert [r["reason"] for r in recs] == ["token 'bot' (UNRESTRICTED)", "token 'bot'"]
     assert tok not in json.dumps(recs) and tok.split("_")[2] not in json.dumps(recs)
 
 
@@ -137,3 +138,43 @@ def test_revoke_all_continues_past_undeletable(vi_home):
         revoke_all(st)
     assert all(t["revoked"] for t in st["tokens"])
     assert not bundle_path(st["tokens"][1]["id"]).exists()
+
+
+def test_issued_audit_marks_unrestricted_only(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    st = {"tokens": []}
+    issue_token(st, "wild", "1h", E, False, 10, None)
+    issue_token(st, "tame", "1h", E, False, 10, ["true"])
+    issued = [r for r in read_all(priv).records if r["decision"] == audit.ISSUED]
+    assert "UNRESTRICTED" in issued[0]["reason"]
+    assert "UNRESTRICTED" not in issued[1]["reason"]
+
+
+def test_issue_audit_oserror_returned_after_work(vi_home, monkeypatch):
+    priv, pub = generate_keypair(); write_public_key(pub)
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(audit, "append", full)
+    st = {"tokens": []}
+    with pytest.raises(OSError):
+        issue_token(st, "bot", "1h", E, False, 10, None)
+    tid = st["tokens"][0]["id"]
+    assert bundle_path(tid).exists()
+    with pytest.raises(OSError):
+        revoke_token(st, tid)
+    assert st["tokens"][0]["revoked"] is True and not bundle_path(tid).exists()
+
+
+def test_revoke_all_continues_past_audit_oserror(vi_home, monkeypatch):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    st = {"tokens": []}
+    issue_token(st, "a", "1h", E, False, 10, None); issue_token(st, "b", "1h", E, False, 10, None)
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(audit, "append", full)
+    with pytest.raises(OSError):
+        revoke_all(st)
+    assert all(t["revoked"] for t in st["tokens"])
+    assert not any(bundle_path(t["id"]).exists() for t in st["tokens"])

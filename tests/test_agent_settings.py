@@ -291,3 +291,71 @@ def test_copy_token_and_setup_line(vi_home, monkeypatch):
     app.handle_config_input(ord("S"))
     assert copied == ["vit_x_y", vi.agent_setup_line("vit_x_y")] and timers == [30, 30]
     assert app.cfg_mode == "agent_token_show"
+
+
+def test_issue_audit_oserror_revokes_new_token(vi_home, monkeypatch):
+    import vault_invaders as vi
+    from vi_agent import tokens
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
+    app.agent_state()["tokens"].append(  # pre-existing record: must not be the one revoked
+        {"id": "0000000000000000", "name": "old", "created": 0, "expires": 9e12,
+         "revoked": False, "allowed_programs": ["/x"]})
+    app._open_agent_issue()
+    app.agent_issue["name"] = "ci"; app.agent_issue["programs"] = "printenv"
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(tokens.audit, "append", full)
+    app._apply_agent_issue()
+    assert app.cfg_error == "AUDIT LOG UNAVAILABLE — TOKEN REVOKED, NOT ISSUED"
+    assert app._agent_token_buf is None
+    st = vi.load_agent_state("master-pw-1")
+    assert st["tokens"][0]["revoked"] is False
+    new = st["tokens"][1]
+    assert new["revoked"] is True and not bundle_path(new["id"]).exists()
+
+
+def test_issue_revoke_incomplete_message(vi_home, monkeypatch):
+    import vault_invaders as vi
+    from vi_agent import tokens
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue["name"] = "ci"; app.agent_issue["programs"] = "printenv"
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(tokens.audit, "append", full)
+    monkeypatch.setattr(vi, "revoke_token", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+    app._apply_agent_issue()
+    assert app.cfg_error == "AUDIT LOG UNAVAILABLE — REVOKE INCOMPLETE, TOKEN ci MAY BE LIVE"
+
+
+def test_issue_persist_and_audit_failure_shows_both(vi_home, monkeypatch):
+    import vault_invaders as vi
+    from vi_agent import tokens
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue["name"] = "ci"; app.agent_issue["programs"] = "printenv"
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(tokens.audit, "append", full)
+    monkeypatch.setattr(app, "persist_agent_state",
+                        lambda: (_ for _ in ()).throw(OSError("disk gone")))
+    app._apply_agent_issue()
+    assert app.cfg_error.startswith("AGENT STATE NOT SAVED")
+    assert "AUDIT LOG UNAVAILABLE" in app.cfg_error
+
+
+def test_issue_persist_failure_revokes_returned_token(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue["name"] = "ci"; app.agent_issue["programs"] = "printenv"
+    monkeypatch.setattr(app, "persist_agent_state",
+                        lambda: (_ for _ in ()).throw(OSError("disk gone")))
+    app._apply_agent_issue()
+    assert app.cfg_error == "AGENT STATE NOT SAVED: disk gone — TOKEN REVOKED, NOT ISSUED"
+    rec = app.agent_state()["tokens"][0]
+    assert rec["revoked"] is True and not bundle_path(rec["id"]).exists()
+    assert app._agent_token_buf is None
