@@ -158,7 +158,7 @@ Use the virtualenv's Python (the one `install.sh` created), since it has the `mc
    `awk`, `find`, ...) trigger a warning that they can run arbitrary code: press ENTER again to
    issue anyway.
 3. The token is shown **once**, together with the exact setup command. Press `S` to copy the
-   setup command, or `C` to copy the token. Leaving the screen erases the token from memory.
+   setup command, or `C` to copy the token. Leaving the screen clears it from the screen.
 
 The setup command has this form:
 
@@ -168,6 +168,17 @@ claude mcp add vault-invaders -e VAULT_INVADERS_TOKEN=<token> -- /path/to/vault-
 
 The token's policy (entries, expiry, allowed programs, raw reveal, rate limit) is frozen into the
 token when it is issued. Changing the settings later does not change tokens already issued.
+
+**Editing a token.** Under **ACTIVE TOKENS**, move down onto a token and press ENTER (or click
+it). The form opens filled in with the token's name, credentials and allowed programs, and
+**EXPIRES IN** offers **keep** (the current expiry) or a new expiry counted from now. Saving
+rewrites the token's bundle in place: the token string does not change, so the agent's config
+needs no update. Saving also takes a fresh copy of the ticked credentials (a rotated password, for
+example) and applies the current raw-reveal, rate-limit and restrict-commands settings, exactly as
+issuing would. The change is recorded as `updated` in the audit trail; if that record cannot be
+written, nothing changes. A running MCP server sees the change on its next request, except whether
+the `get_secret` tool exists, which it decides at startup. Tokens issued before this feature
+existed cannot be edited: issue a new one and revoke the old one.
 
 When the vault is unlocked with interactive mode on, the server uses the interactive path even if
 a token is set. Otherwise it uses the token.
@@ -245,8 +256,13 @@ so a fully compromised process running as your user (malware) is out of scope.
   a list for long-lived tokens. An unrestricted token (Restrict commands off) can run anything with the
   secrets in its environment, which in practice means the agent can read them.
 - **Tokens are snapshots.** A token's bundle holds copies of the entries as they were when it was
-  issued. Later edits to those entries (a rotated password, for example) are not seen until you
-  issue a new token.
+  issued or last edited. Later edits to those entries (a rotated password, for example) are not
+  seen until you edit the token (ENTER, then save) or issue a new one.
+- **Your master password also recovers live tokens.** So that tokens can be edited, the agent
+  state (`~/.vault_invaders/agent_state.enc`, encrypted with your master password like the vault)
+  keeps every active token's string. Anyone with your master password and that file can recover the
+  tokens, and with them the bundles' contents, which they could read from the vault anyway.
+  Revoking a token deletes its stored string.
 - **"The model never sees a secret" holds only by default.** Once you enable raw reveal, every
   `get_secret` call you approve or allow through a token puts the value into the model's context.
   So does any allowed program that prints its environment or otherwise outputs the secret in a
