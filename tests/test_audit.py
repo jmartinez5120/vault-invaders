@@ -176,7 +176,7 @@ def test_sealed_nested_plaintext_is_broken_not_crash(vi_home):
     prev = _audit._sha(lines[0])
     eph = X25519PrivateKey.generate()
     epk = eph.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw)
-    key = _audit._derive(eph.exchange(X25519PublicKey.from_public_bytes(pub)), epk)
+    key = _audit._derive(eph.exchange(X25519PublicKey.from_public_bytes(pub[:32])), epk)  # v1: X25519 half
     nonce = b"\0" * 12
     ct = ChaCha20Poly1305(key).encrypt(nonce, b"[" * 200000 + b"]" * 200000, prev.encode())
     b = lambda x: _b64.b64encode(x).decode()
@@ -392,3 +392,80 @@ def test_read_all_does_not_block_forever_on_writer_lock(vi_home):
         assert [x["decision"] for x in r.records] == ["listed"]
     finally:
         os.close(fd)
+
+
+# ---- hybrid X25519 + ML-KEM-1024 (post-quantum) ---------------------------------
+
+import json as _json_h
+
+from vi_agent.audit import public_key_for, upgrade_private_key
+
+
+def _legacy_keypair():
+    """An X25519-only key pair, as every install created before the hybrid change."""
+    from cryptography.hazmat.primitives import serialization as s
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    k = X25519PrivateKey.generate()
+    return (k.private_bytes(s.Encoding.Raw, s.PrivateFormat.Raw, s.NoEncryption()),
+            k.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw))
+
+
+def _versions():
+    return [_json_h.loads(ln)["v"] for ln in audit_log_path().read_text().splitlines()]
+
+
+def test_hybrid_keypair_and_v2_records(vi_home):
+    priv, pub = generate_keypair()
+    assert len(priv) == 32 + 64 and len(pub) == 32 + 1568
+    write_public_key(pub)
+    append({"decision": DENIED, "system": "pg"})
+    line = _json_h.loads(audit_log_path().read_text().splitlines()[0])
+    assert line["v"] == 2 and len(_b64.b64decode(line["kem"])) == 1568
+    r = read_all(priv)
+    assert [x["system"] for x in r.records] == ["pg"] and r.broken_at is None
+
+
+def test_v2_record_cannot_be_read_with_the_x25519_half_alone(vi_home):
+    """The point of the hybrid: breaking X25519 (e.g. by a quantum computer)
+    is not enough to read new records."""
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    assert read_all(priv[:32]).broken_at == 0
+
+
+def test_tampered_kem_ciphertext_breaks_the_chain(vi_home):
+    priv, pub = generate_keypair(); write_public_key(pub)
+    append({"decision": DENIED})
+    obj = _json_h.loads(audit_log_path().read_text())
+    kem = bytearray(_b64.b64decode(obj["kem"])); kem[0] ^= 1
+    obj["kem"] = _b64.b64encode(bytes(kem)).decode()
+    audit_log_path().write_text(_json_h.dumps(obj) + "\n")
+    assert read_all(priv).broken_at == 0
+
+
+def test_legacy_log_stays_readable_after_upgrade(vi_home):
+    old_priv, old_pub = _legacy_keypair(); write_public_key(old_pub)
+    append({"decision": DENIED, "system": "a"})
+    append({"decision": DENIED, "system": "b"})
+    new_priv = upgrade_private_key(old_priv)
+    assert new_priv[:32] == old_priv and len(new_priv) == 96
+    write_public_key(public_key_for(new_priv))
+    append({"decision": DENIED, "system": "c"})
+    r = read_all(new_priv)
+    assert [x["system"] for x in r.records] == ["a", "b", "c"] and r.broken_at is None
+    assert _versions() == [1, 1, 2]
+    assert read_all(old_priv).broken_at == 2  # the old key cannot read the new record
+
+
+def test_upgrade_is_idempotent_and_public_key_for_matches(vi_home):
+    priv, pub = generate_keypair()
+    assert upgrade_private_key(priv) == priv and public_key_for(priv) == pub
+    lp, lpub = _legacy_keypair()
+    assert public_key_for(lp) == lpub
+
+
+def test_read_public_key_accepts_only_legacy_or_hybrid_sizes(vi_home):
+    ensure_agent_dir()
+    for n, ok in ((32, True), (1600, True), (33, False), (1599, False), (1601, False)):
+        audit_pub_path().write_bytes(b"\x01" * n)
+        assert (read_public_key() is not None) is ok, n

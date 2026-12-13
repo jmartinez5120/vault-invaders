@@ -9,6 +9,7 @@
 ║   ├─ SHAKE-256 key expansion (SHA-3 sponge, post-quantum)    ║
 ║   ├─ AES-256-GCM  (layer 1 — 128-bit post-quantum security) ║
 ║   └─ ChaCha20-Poly1305 (layer 2 — defense in depth)         ║
+║  Agent audit log: hybrid X25519 + ML-KEM-1024 (FIPS 203)     ║
 ╚══════════════════════════════════════════════════════════════╝
 
 Usage:
@@ -56,6 +57,12 @@ try:
     from argon2.low_level import hash_secret_raw, Type
 except ImportError:
     print("\n  ⚠  pip3 install argon2-cffi\n")
+    sys.exit(1)
+
+try:  # the audit log needs ML-KEM (cryptography 51+); older virtualenvs must upgrade
+    import cryptography.hazmat.primitives.asymmetric.mlkem  # noqa: F401
+except ImportError:
+    print("Vault Invaders needs cryptography 51 or newer (for ML-KEM). Re-run install.sh to upgrade its virtualenv.", file=sys.stderr)
     sys.exit(1)
 
 # vi_agent needs cryptography, so it comes after the friendly hints above.
@@ -232,6 +239,8 @@ def load_agent_state(master_pw: str) -> dict:
     """Load the encrypted agent state, or return a fresh one if none exists.
 
     State: {"audit_private_key": b64, "tokens": [...], "audit_head": {...}}.
+    audit_private_key is a hybrid X25519 + ML-KEM-1024 key (96 bytes), or a
+    legacy X25519 key (32 bytes) that VaultApp upgrades on first use.
     A fresh state generates a new audit keypair and writes the public key
     (audit.pub). If the state file is missing but audit.pub exists, audit.pub
     is overwritten: the old audit log becomes unreadable, which is acceptable
@@ -1012,7 +1021,34 @@ class VaultApp:
         """Agent state, loaded lazily (one Argon2 derivation) and cached until lock."""
         if self._agent_state_cache is None:
             self._agent_state_cache = load_agent_state(self.master_pw)
+            self._ensure_hybrid_audit_key(self._agent_state_cache)
         return self._agent_state_cache
+
+    def _ensure_hybrid_audit_key(self, state: dict) -> None:
+        """Bring the audit key up to hybrid X25519 + ML-KEM-1024 and make sure
+        audit.pub matches it (best effort, never raises).
+
+        Order matters: the upgraded private key is saved first, and only then
+        is audit.pub switched, because agents seal new records to audit.pub. A
+        record sealed to an ML-KEM key that was never saved would be lost. The
+        X25519 half is kept, so records written before the upgrade stay readable."""
+        try:
+            priv = base64.b64decode(state["audit_private_key"])
+            if len(priv) == agent_audit.LEGACY_PRIV_LEN and agent_state_path().exists():
+                old = state["audit_private_key"]
+                state["audit_private_key"] = base64.b64encode(
+                    agent_audit.upgrade_private_key(priv)).decode("ascii")
+                try:
+                    save_agent_state(state, self.master_pw)
+                except Exception:
+                    state["audit_private_key"] = old  # keep sealing to the saved key
+                    return
+                priv = base64.b64decode(state["audit_private_key"])
+            want = agent_audit.public_key_for(priv)
+            if agent_state_path().exists() and agent_audit.read_public_key() != want:
+                write_public_key(want)  # missing, legacy, or not ours: repair from the state
+        except Exception:
+            pass
 
     def persist_agent_state(self) -> None:
         save_agent_state(self.agent_state(), self.master_pw)

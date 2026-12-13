@@ -175,3 +175,78 @@ def test_change_pw_vault_save_and_rollback_fail(vi_home, monkeypatch):
     assert "AGENT STATE ON NEW PW" in app.cfg_error
     assert app._agent_state_cache is not None
     assert app.master_pw == "old-password"
+
+
+# ---- upgrading an install's audit key to hybrid X25519 + ML-KEM -----------------
+
+def _legacy_state(vi):
+    """Write an agent state + audit.pub as an install from before the hybrid change."""
+    import base64
+    from cryptography.hazmat.primitives import serialization as s
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from vi_agent import audit
+    k = X25519PrivateKey.generate()
+    priv = k.private_bytes(s.Encoding.Raw, s.PrivateFormat.Raw, s.NoEncryption())
+    audit.write_public_key(k.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw))
+    vi.save_agent_state({"audit_private_key": base64.b64encode(priv).decode(), "tokens": [],
+                         "audit_head": {"count": 0, "hash": ""}}, "master-pw-1")
+    audit.append({"decision": audit.DENIED, "system": "before-upgrade"})
+    return priv
+
+
+def _unlocked(vi, vi_home, monkeypatch):
+    vi_home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setattr(vi, "CONFIG_PATH", vi_home / "vault_invaders.conf")
+    monkeypatch.setattr(vi, "get_vault_path", lambda: vi_home / "v.enc")
+    app = vi.VaultApp(None)
+    app._init_secure_storage([], "master-pw-1")
+    return app
+
+
+def test_unlock_upgrades_legacy_audit_key_and_keeps_old_records(vi_home, monkeypatch):
+    import base64
+    import vault_invaders as vi
+    from vi_agent import audit
+    old = _legacy_state(vi)
+    app = _unlocked(vi, vi_home, monkeypatch)
+    st = app.agent_state()
+    new = base64.b64decode(st["audit_private_key"])
+    assert len(new) == 96 and new[:32] == old
+    on_disk = base64.b64decode(vi.load_agent_state("master-pw-1")["audit_private_key"])
+    assert on_disk == new                                     # persisted
+    assert read_public_key() == audit.public_key_for(new)     # agents now seal hybrid
+    audit.append({"decision": audit.DENIED, "system": "after-upgrade"})
+    r = audit.read_all(new)
+    assert [x["system"] for x in r.records] == ["before-upgrade", "after-upgrade"]
+    assert r.broken_at is None
+
+
+def test_upgrade_not_persisted_keeps_legacy_key(vi_home, monkeypatch):
+    """If the upgraded key cannot be saved, nothing may be sealed to it:
+    the in-memory key and audit.pub stay as they were."""
+    import base64
+    import vault_invaders as vi
+    old = _legacy_state(vi)
+    old_pub = read_public_key()
+    app = _unlocked(vi, vi_home, monkeypatch)
+
+    def fail(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(vi, "save_agent_state", fail)
+    st = app.agent_state()
+    assert base64.b64decode(st["audit_private_key"]) == old
+    assert read_public_key() == old_pub
+
+
+def test_missing_audit_pub_is_rewritten_from_the_state(vi_home, monkeypatch):
+    import vault_invaders as vi
+    from vi_agent import audit
+    from vi_agent.paths import audit_pub_path
+    app = _unlocked(vi, vi_home, monkeypatch)
+    st = app.agent_state(); app.persist_agent_state()
+    import base64
+    want = audit.public_key_for(base64.b64decode(st["audit_private_key"]))
+    audit_pub_path().unlink()
+    app2 = _unlocked(vi, vi_home, monkeypatch)
+    app2.agent_state()
+    assert read_public_key() == want

@@ -1,9 +1,21 @@
 """Sealed, hash-chained audit log.
 
-Records are sealed to an X25519 public key so agent processes can append but
-not read; only the holder of the private key (the unlocked TUI) can decrypt.
-Each line carries the SHA-256 of the previous line, so edits and deletions are
+Records are sealed to a public key so agent processes can append but not
+read; only the holder of the private key (the unlocked TUI) can decrypt. Each
+line carries the SHA-256 of the previous line, so edits and deletions are
 detectable.
+
+Key formats (raw bytes):
+  hybrid (current)  private = X25519 key (32) || ML-KEM-1024 seed (64)
+                    public  = X25519 key (32) || ML-KEM-1024 key (1568)
+  legacy            private = X25519 key (32); public = X25519 key (32)
+
+Record versions:
+  v2  hybrid: an ephemeral X25519 exchange AND an ML-KEM-1024 encapsulation;
+      both shared secrets go through HKDF, so a record stays confidential as
+      long as either X25519 or ML-KEM holds (a quantum computer breaks X25519).
+  v1  legacy: X25519 only. Still written while audit.pub is a legacy key, and
+      always readable, because upgrading keeps the X25519 half of the key.
 """
 import base64
 import binascii
@@ -17,6 +29,9 @@ from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.mlkem import (
+    MLKEM1024PrivateKey, MLKEM1024PublicKey,
+)
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey, X25519PublicKey,
 )
@@ -44,7 +59,12 @@ LOG_ROTATED = "log-rotated"
 GENESIS = "0" * 64
 _APPEND_ATTEMPTS = 5
 _INFO = b"vault-invaders-audit-v1"
+_INFO2 = b"vault-invaders-audit-v2-x25519-mlkem1024"
 _RAW = serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+_PUB_RAW = serialization.Encoding.Raw, serialization.PublicFormat.Raw
+X_LEN, MLKEM_SEED_LEN, MLKEM_PUB_LEN, MLKEM_CT_LEN = 32, 64, 1568, 1568
+LEGACY_PUB_LEN, HYBRID_PUB_LEN = X_LEN, X_LEN + MLKEM_PUB_LEN
+LEGACY_PRIV_LEN, HYBRID_PRIV_LEN = X_LEN, X_LEN + MLKEM_SEED_LEN
 
 
 @dataclass
@@ -57,9 +77,40 @@ class AuditReadResult:
 
 
 def generate_keypair() -> "tuple[bytes, bytes]":
-    priv = X25519PrivateKey.generate()
-    return priv.private_bytes(*_RAW), priv.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    """A new hybrid (X25519 + ML-KEM-1024) key pair: (private, public)."""
+    priv = upgrade_private_key(X25519PrivateKey.generate().private_bytes(*_RAW))
+    return priv, public_key_for(priv)
+
+
+def upgrade_private_key(priv: bytes) -> bytes:
+    """Legacy X25519-only private key -> hybrid, keeping the X25519 half so
+    records already written (v1) stay readable. A hybrid key is returned as is."""
+    if len(priv) == HYBRID_PRIV_LEN:
+        return priv
+    if len(priv) != LEGACY_PRIV_LEN:
+        raise ValueError("not an audit private key")
+    return priv + MLKEM1024PrivateKey.generate().private_bytes_raw()
+
+
+def public_key_for(priv: bytes) -> bytes:
+    """The public key (as written to audit.pub) for a legacy or hybrid private key."""
+    x, m = _private_keys(priv)
+    if x is None:
+        raise ValueError("not an audit private key")
+    pub = x.public_key().public_bytes(*_PUB_RAW)
+    return pub + m.public_key().public_bytes_raw() if m is not None else pub
+
+
+def _private_keys(priv: bytes) -> "tuple[X25519PrivateKey | None, MLKEM1024PrivateKey | None]":
+    try:
+        if len(priv) == LEGACY_PRIV_LEN:
+            return X25519PrivateKey.from_private_bytes(priv), None
+        if len(priv) == HYBRID_PRIV_LEN:
+            return (X25519PrivateKey.from_private_bytes(priv[:X_LEN]),
+                    MLKEM1024PrivateKey.from_seed_bytes(priv[X_LEN:]))
+    except ValueError:
+        pass
+    return None, None
 
 
 def write_public_key(pub: bytes) -> None:
@@ -73,29 +124,42 @@ def read_public_key() -> "bytes | None":
     except OSError:
         return None
     try:
-        data = os.read(fd, 64)
+        data = os.read(fd, HYBRID_PUB_LEN + 1)
     except OSError:
         return None
     finally:
         os.close(fd)
-    return data if len(data) == 32 else None
+    return data if len(data) in (LEGACY_PUB_LEN, HYBRID_PUB_LEN) else None
 
 
 def _derive(shared: bytes, epk: bytes) -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=epk, info=_INFO).derive(shared)
 
 
+def _derive_hybrid(ss_x: bytes, ss_m: bytes, epk: bytes, kem_ct: bytes, x_pub: bytes) -> bytes:
+    """One key from both shared secrets. The salt binds the record's two
+    ciphertexts and the info binds the recipient's X25519 key, so a secret
+    cannot be replayed into another record or key."""
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=epk + kem_ct,
+                info=_INFO2 + x_pub).derive(ss_m + ss_x)
+
+
 def _seal(pub: bytes, prev: str, record: dict) -> str:
+    x_pub = pub[:X_LEN]
     eph = X25519PrivateKey.generate()
-    epk = eph.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    key = _derive(eph.exchange(X25519PublicKey.from_public_bytes(pub)), epk)
+    epk = eph.public_key().public_bytes(*_PUB_RAW)
+    ss_x = eph.exchange(X25519PublicKey.from_public_bytes(x_pub))
+    b64 = lambda b: base64.b64encode(b).decode()
+    if len(pub) == HYBRID_PUB_LEN:
+        ss_m, kem_ct = MLKEM1024PublicKey.from_public_bytes(pub[X_LEN:]).encapsulate()
+        key, head = (_derive_hybrid(ss_x, ss_m, epk, kem_ct, x_pub),
+                     {"v": 2, "prev": prev, "epk": b64(epk), "kem": b64(kem_ct)})
+    else:
+        key, head = _derive(ss_x, epk), {"v": 1, "prev": prev, "epk": b64(epk)}
     nonce = os.urandom(12)
     ct = ChaCha20Poly1305(key).encrypt(
         nonce, json.dumps(record, separators=(",", ":")).encode(), prev.encode())
-    b64 = lambda b: base64.b64encode(b).decode()
-    return json.dumps({"v": 1, "prev": prev, "epk": b64(epk), "n": b64(nonce), "ct": b64(ct)},
-                      separators=(",", ":"))
+    return json.dumps({**head, "n": b64(nonce), "ct": b64(ct)}, separators=(",", ":"))
 
 
 def _sha(line: bytes) -> str:
@@ -166,16 +230,28 @@ def append(record: dict, pub: "bytes | None" = None) -> str:
     raise UnsafePathError("audit log kept being replaced; record not written")
 
 
-def _open_line(priv: X25519PrivateKey, line: bytes, prev: str) -> "dict | None":
-    """Return the decrypted record, or None if the line is invalid."""
+def _open_line(keys: tuple, line: bytes, prev: str) -> "dict | None":
+    """Return the decrypted record, or None if the line is invalid. keys is
+    (X25519 private key, ML-KEM private key or None): a v2 line needs both."""
+    x, m = keys
     try:
         obj = json.loads(line)
-        if not isinstance(obj, dict) or obj.get("v") != 1 or obj.get("prev") != prev:
+        if not isinstance(obj, dict) or obj.get("v") not in (1, 2) or obj.get("prev") != prev:
             return None
         epk = base64.b64decode(obj["epk"], validate=True)
         nonce = base64.b64decode(obj["n"], validate=True)
         ct = base64.b64decode(obj["ct"], validate=True)
-        key = _derive(priv.exchange(X25519PublicKey.from_public_bytes(epk)), epk)
+        ss_x = x.exchange(X25519PublicKey.from_public_bytes(epk))
+        if obj["v"] == 2:
+            if m is None:
+                return None
+            kem_ct = base64.b64decode(obj["kem"], validate=True)
+            if len(kem_ct) != MLKEM_CT_LEN:
+                return None
+            key = _derive_hybrid(ss_x, m.decapsulate(kem_ct), epk, kem_ct,
+                                 x.public_key().public_bytes(*_PUB_RAW))
+        else:
+            key = _derive(ss_x, epk)
         rec = json.loads(ChaCha20Poly1305(key).decrypt(nonce, ct, prev.encode()))
     except (ValueError, KeyError, TypeError, binascii.Error, InvalidTag, RecursionError):
         return None
@@ -228,13 +304,10 @@ def read_all(priv: bytes, expected_head: "tuple[int, str] | None" = None) -> Aud
         finally:
             os.close(fd)
     lines = [ln for ln in raw.split(b"\n") if ln]
-    try:
-        key = X25519PrivateKey.from_private_bytes(priv)
-    except ValueError:
-        key = None
+    keys = _private_keys(priv)
     records, prev, broken = [], GENESIS, None
     for i, ln in enumerate(lines):
-        rec = _open_line(key, ln, prev) if key else None
+        rec = _open_line(keys, ln, prev) if keys[0] is not None else None
         if rec is None:
             broken = i
             break

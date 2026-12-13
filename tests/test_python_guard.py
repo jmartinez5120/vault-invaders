@@ -51,3 +51,21 @@ def test_missing_cryptography_gets_install_hint(vi_home):
     assert r.returncode == 1
     assert "pip3 install cryptography" in r.stdout + r.stderr
     assert "Traceback" not in r.stderr
+
+
+# An install whose virtualenv still has cryptography < 51 (no ML-KEM).
+_NO_MLKEM = r"""
+import runpy, sys
+sys.modules["cryptography.hazmat.primitives.asymmetric.mlkem"] = None
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+MLKEM_MSG = "Vault Invaders needs cryptography 51 or newer (for ML-KEM). Re-run install.sh to upgrade its virtualenv."
+
+
+@pytest.mark.parametrize("script", ["vault_invaders.py", "vault_agent.py"])
+def test_old_cryptography_gets_upgrade_hint(script, vi_home):
+    r = subprocess.run([sys.executable, "-c", _NO_MLKEM, str(ROOT / script)], cwd=ROOT,
+                       env=dict(os.environ), capture_output=True, text=True, timeout=30,
+                       stdin=subprocess.DEVNULL)
+    assert r.returncode == 1
+    assert MLKEM_MSG in r.stderr and "Traceback" not in r.stderr
