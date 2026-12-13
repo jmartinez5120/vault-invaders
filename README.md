@@ -125,7 +125,7 @@ Other settings on the same screen:
 | Allow raw reveal | off | Enables the `get_secret` tool, which returns a value to the model. Interactive reveal requests are shown in red and can only be allowed once. |
 | Rate limit | 10 req/min | Per client connection (interactive) or per token (unattended). Requests over the limit are denied. |
 | Approval timeout | 60 s | An approval modal left unanswered is denied. |
-| Restrict commands | on | New tokens must list the programs they may run. Off: new tokens may run any command; they are marked **UNRESTRICTED** in the token list and in the audit trail. |
+| Restrict commands | on | Shells and interpreters (`bash`, `python`, `node`, `env`, ...) are blocked unless you list one yourself (you get a warning first). The allowed-programs list is **optional**: fill it in to limit a token to exactly those programs, or leave it empty to allow any other program. Off: new tokens may run any command, shells included; they are marked **UNRESTRICTED** in the token list and in the audit trail. |
 | Default programs | none | Pre-fills the allowed-programs field when you issue a token. |
 
 **Flag the entries.** In the add/edit form, move to **AGENT ACCESS** and press SPACE. Flagged
@@ -149,7 +149,8 @@ Use the virtualenv's Python (the one `install.sh` created), since it has the `mc
 **Unattended.** Turn on *Unattended mode*, then choose **[ISSUE TOKEN]**:
 
 1. Give the token a name (e.g. `trading-bot`) and an expiry: 1h, 8h, 24h, 7d or 30d.
-2. List the allowed programs, comma-separated (e.g. `psql, aws, /usr/bin/curl`). Each name is
+2. Optionally list the allowed programs, comma-separated (e.g. `psql, aws, /usr/bin/curl`). Left
+   empty, the token may run any program except shells and interpreters. Each listed name is
    resolved to an absolute path when you issue the token. Shells, interpreters and wrappers
    (`sh`, `bash`, `zsh`, `python*`, `node`, `perl`, `ruby`, `osascript`, `env`, `xargs`, `sudo`,
    `awk`, `find`, ...) trigger a warning that they can run arbitrary code: press ENTER again to
@@ -235,8 +236,11 @@ so a fully compromised process running as your user (malware) is out of scope.
   host the agent picks, and some programs have shell escapes (`psql`'s `\!`,
   `git -c core.sshCommand=...`). Allowlist only programs whose arguments you would accept from an
   untrusted caller.
-- **Restricted vs unrestricted tokens.** A restricted token can only run the programs resolved
-  when it was issued. An unrestricted token (Restrict commands off) can run anything with the
+- **Restricted vs unrestricted tokens.** A token with an allowed-programs list can only run the
+  programs resolved when it was issued. A token issued with an empty list can run any program
+  except shells and interpreters, which includes programs such as `cat` or `printenv` that print
+  their input or environment; redaction catches the secret only when it appears verbatim, so prefer
+  a list for long-lived tokens. An unrestricted token (Restrict commands off) can run anything with the
   secrets in its environment, which in practice means the agent can read them.
 - **Tokens are snapshots.** A token's bundle holds copies of the entries as they were when it was
   issued. Later edits to those entries (a rotated password, for example) are not seen until you

@@ -61,9 +61,8 @@ def issue_token(state: dict, name: str, ttl: str, entries: "list[dict]",
         raise IssueError("entry not flagged for agent access")
     allowed = None
     if programs is not None:
-        if not programs:
-            raise IssueError("no allowed programs")
-        allowed, _ = resolve_allowlist(programs)
+        # [] = any program except shells/interpreters (enforced by check_allowed)
+        allowed, _ = resolve_allowlist(programs) if programs else ([], [])
     created = time.time() if now is None else now
     expires = created + TTL_CHOICES[ttl]
     token, token_id, secret = make_token()
@@ -77,7 +76,9 @@ def issue_token(state: dict, name: str, ttl: str, entries: "list[dict]",
         "allowed_programs": allowed, "allow_reveal": allow_reveal,
         "rate_limit": rate_limit, "revoked": False,
     })
-    err = _audit(audit.ISSUED, token_id, name, " (UNRESTRICTED)" if allowed is None else "")
+    note = (" (UNRESTRICTED)" if allowed is None
+            else " (ANY PROGRAM EXCEPT SHELLS/INTERPRETERS)" if not allowed else "")
+    err = _audit(audit.ISSUED, token_id, name, note)
     if err:
         raise err
     return token

@@ -53,7 +53,16 @@ def test_issue_rejects_unflagged_and_empty(vi_home):
     with pytest.raises(IssueError): issue_token({"tokens": []}, "bot", "1h", [dict(E[0], agent_access=False)], False, 10, None)
     with pytest.raises(IssueError): issue_token({"tokens": []}, "", "1h", E, False, 10, None)
     with pytest.raises(IssueError): issue_token({"tokens": []}, "bot", "2h", E, False, 10, None)
-    with pytest.raises(IssueError): issue_token({"tokens": []}, "bot", "1h", E, False, 10, [])
+
+
+def test_issue_empty_program_list_allows_any_but_shells(vi_home):
+    from vi_agent.bundle import open_bundle
+    priv, pub = generate_keypair(); write_public_key(pub)
+    st = {"tokens": []}
+    tok = issue_token(st, "bot", "1h", E, False, 10, [])
+    hdr, _ = open_bundle(tok)
+    assert hdr.policy.allowed_programs == [] and st["tokens"][0]["allowed_programs"] == []
+    assert read_all(priv).records[-1]["reason"] == "token 'bot' (ANY PROGRAM EXCEPT SHELLS/INTERPRETERS)"
 
 
 def test_resolve_allowlist_warns_interpreters():

@@ -33,3 +33,18 @@ def test_unrestricted_allows_any_resolvable():
 def test_is_interpreter():
     assert is_interpreter("/bin/sh") and is_interpreter("/opt/homebrew/bin/python3.14")
     assert not is_interpreter("/usr/bin/true")
+
+
+def test_empty_list_allows_any_program_except_shells():
+    assert check_allowed("true", []).endswith("/true")
+    for shell in ("sh", "env"):
+        with pytest.raises(NotAllowed, match="shells and interpreters are blocked"):
+            check_allowed(shell, [])
+
+
+def test_listed_programs_still_exact(tmp_path):
+    allowed = [resolve_program("true")]
+    assert check_allowed("true", allowed) == allowed[0]
+    with pytest.raises(NotAllowed, match="program not allowed"):
+        check_allowed("false", allowed)
+    assert check_allowed("sh", None)  # unrestricted (Restrict commands off) still allows shells

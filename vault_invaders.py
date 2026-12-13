@@ -298,6 +298,7 @@ AGENT_DEFAULTS = {
 RATE_LIMIT_CHOICES = [5, 10, 30, 60]
 TIMEOUT_CHOICES = [30, 60, 120]
 TTL_KEYS = list(TTL_CHOICES)
+ANY_PROGRAM_LABEL = "ANY (no shells/interpreters)"
 ALLOWLIST_WARNING = "⚠ The agent picks the args: allow only programs safe with any argv"
 AGENT_SCRIPT = str(Path(__file__).resolve().parent / "vault_agent.py")
 # Rows of the Agent Access screen, in display order.
@@ -598,6 +599,7 @@ def audit_token_rows(state: dict, now: "float | None" = None) -> "list[dict]":
         rows.append({"id": r.get("id"), "name": _safe_text(r.get("name", "")), "status": status,
                      "expiry": expiry, "entries": _safe_text(ents) or "-",
                      "programs": "UNRESTRICTED" if progs is None
+                     else ANY_PROGRAM_LABEL if not progs
                      else _safe_text(", ".join(os.path.basename(p) for p in progs))})
     return rows
 
@@ -2215,7 +2217,9 @@ class VaultApp:
             self.s(row, vx, shown or "(empty)", curses.color_pair(C_GREEN) if pv else curses.color_pair(C_DIM))
             if cur == "programs":
                 self.s(row, vx+len(shown), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
-            self.s(row+1, vx, "comma-separated, e.g. psql, curl", curses.color_pair(C_DIM))
+            self.s(row+1, vx, ("comma-separated, e.g. psql, curl  ·  optional" if pv else
+                               "optional · empty = any program except shells/interpreters")[:max(1, w-vx-2)],
+                   curses.color_pair(C_DIM))
             self.s(row+2, lx, ALLOWLIST_WARNING[:w-8], curses.color_pair(C_YELLOW))
             row += 4
         else:
@@ -3546,9 +3550,6 @@ class VaultApp:
                 except IssueError as e:
                     self.cfg_error = f"CANNOT ISSUE: {e}"
                     return
-                if not resolved:
-                    self.cfg_error = "LIST AT LEAST ONE ALLOWED PROGRAM"
-                    return
                 if warnings:
                     f["resolved"], f["warnings"] = resolved, warnings
                     return
@@ -4123,6 +4124,7 @@ class VaultApp:
             px = x + 1 + len(line)
             if px < x + w - 1:
                 pa = (curses.color_pair(C_RED) | curses.A_BOLD if r["programs"] == "UNRESTRICTED"
+                      else curses.color_pair(C_YELLOW) if r["programs"] == ANY_PROGRAM_LABEL
                       else curses.color_pair(C_GREEN))
                 self.s(row, px, ellipsize(r["programs"], max(1, x + w - 1 - px)), pa)
             self.s(row + 1, x + 3, ellipsize(f"entries: {r['entries']}", max(1, tw - 2)), dim)

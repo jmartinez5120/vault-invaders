@@ -124,6 +124,20 @@ def test_issue_flow_stores_resolved_programs_and_shows_token(vi_home, monkeypatc
     assert bytes(buf) == b"\x00" * len(buf)
 
 
+def test_issue_with_empty_programs_is_allowed(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue["name"] = "ci"
+    app.agent_issue["programs"] = ""
+    app._apply_agent_issue()
+    assert app.cfg_error == "" and app.cfg_mode == "agent_token_show"
+    hdr, _ = open_bundle(app._agent_token_buf.decode())
+    assert hdr.policy.allowed_programs == []
+    rows = vi.audit_token_rows(vi.load_agent_state("master-pw-1"))
+    assert rows[0]["programs"] == vi.ANY_PROGRAM_LABEL
+
+
 def test_issue_interpreter_needs_second_enter(vi_home, monkeypatch):
     import vault_invaders as vi
     app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True})
