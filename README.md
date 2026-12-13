@@ -116,7 +116,7 @@ Open **Config → [8] Agent Access**. Each mode is turned on separately.
 | Mode | Who is present | How access is granted |
 |---|---|---|
 | **Interactive** | You, at the keyboard | The vault is unlocked in the TUI. Every request for a secret opens an approval modal: **[1] Allow once**, **[2] Allow for session**, **[3] Deny**, **[L] Lock**. Unanswered requests are denied when the approval timeout runs out. Listing entries needs no approval but is audited. |
-| **Unattended** | Nobody | You issue a token in advance. It reaches only the entries you flagged for agent access, expires, and carries a fixed policy. The TUI does not need to be running. |
+| **Unattended** | Nobody | You issue a token in advance. It reaches only the entries you flagged for agent access, expires, and carries its own policy, which you can edit later without changing the token. The TUI does not need to be running. |
 
 Other settings on the same screen:
 
@@ -124,7 +124,7 @@ Other settings on the same screen:
 |---|---|---|
 | Allow raw reveal | off | Enables the `get_secret` tool, which returns a value to the model. Interactive reveal requests are shown in red and can only be allowed once. |
 | Rate limit | 10 req/min | Per client connection (interactive) or per token (unattended). Requests over the limit are denied. Choices: 5, 10, 30, 60 or **unlimited** (no cap: a runaway agent can then make requests, and audit records, as fast as it likes). |
-| Approval timeout | 60 s | An approval modal left unanswered is denied. |
+| Approval timeout | 60 s | An approval modal left unanswered is denied, and recorded as `timeout`. Choices: 30, 60 or 120 s. |
 | Restrict commands | on | Shells and interpreters (`bash`, `python`, `node`, `env`, ...) are blocked unless you list one yourself (you get a warning first). The allowed-programs list is **optional**: fill it in to limit a token to exactly those programs, or leave it empty to allow any other program. Off: new tokens may run any command, shells included; they are marked **UNRESTRICTED** in the token list and in the audit trail. |
 | Default programs | none | Pre-fills the allowed-programs field when you issue a token. |
 
@@ -135,6 +135,18 @@ mode an agent can ask for any entry, but every request still needs your approval
 **"Allow for session"** covers the same entry, the same agent connection, the same tool and the
 same resolved program until the vault locks. A different program asks again. Each command run
 under a session grant still shows a toast. Agent activity never resets the auto-lock timer.
+
+**Reading the approval modal.** The modal shows the requesting client and pid, the entry, the
+fields asked for, the resolved program and the full command, wrapped over as many rows as the
+screen allows. When the command is too long to fit, the modal says `… +N more chars — press [V]
+to view all`, and **[1]** and **[2]** stay disabled until you have opened the **[V]** full view
+(scroll with ↑↓/PgUp/PgDn, ESC returns to the modal). **[3]**/ESC deny and **[L]** lock always work.
+Any character outside plain ASCII in the client name, program or command is shown as an escape
+such as `\uff58`. Wide, zero-width and look-alike characters cannot then hide part of a command or
+make it look like something else.
+
+The interactive **rate limit** and **approval timeout** are read when the listener starts: after
+changing them, turn *Interactive mode* off and on, or lock and unlock the vault.
 
 ### Setup with Claude Code
 
@@ -171,7 +183,8 @@ claude mcp add vault-invaders -e VAULT_INVADERS_TOKEN=<token> -- /path/to/vault-
 ```
 
 The token's policy (entries, expiry, allowed programs, raw reveal, rate limit) is frozen into the
-token when it is issued. Changing the settings later does not change tokens already issued.
+token when it is issued. Changing the settings later does not change tokens already issued, until
+you edit the token.
 
 **Editing a token.** Under **ACTIVE TOKENS**, move down onto a token and press ENTER (or click
 it). The form opens filled in with the token's name, credentials and allowed programs, and
@@ -220,6 +233,8 @@ Open the **🛡 Audit** tab and press ENTER:
   is labeled *unverified*.
 - **`t` Tokens**: active, expired and revoked tokens with their entries. `r` revokes a token (its
   bundle is deleted and agents using it stop working).
+- Token changes are recorded too: `issued`, `updated` (an edit saved from Agent Access) and
+  `revoked`. They are bookkeeping, so they do not count toward "requests today".
 - **`s` Sessions**: current interactive "allow for session" grants. `r` revokes one.
 
 Turning *Unattended mode* off revokes every outstanding token.

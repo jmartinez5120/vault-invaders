@@ -257,6 +257,29 @@ be more specific.
   (`claude mcp add vault-invaders -- <venv>/bin/python <repo>/vault_agent.py`), how to
   pass the token for unattended use, and the threat model and limitations above.
 
+## Amendments (2026-12-13)
+
+Changes made after the original design, on the same branch:
+
+- **Tokens can be edited in place.** Selecting an active token under ACTIVE TOKENS opens the
+  issue form pre-filled; saving rewrites the bundle with the same token id and secret, so the
+  agent's config does not change. To allow this, the token registry keeps each live token's
+  string inside the agent state, which is encrypted with the master password, and drops it on
+  revoke. This replaces "no secret" in the registry (step 4 of issuing above): anyone with the
+  master password and the agent state can recover live tokens. The policy is still frozen into
+  the bundle's authenticated header; an edit writes a new header. The rewrite is all or nothing:
+  the new bundle is written to a temp file, an `updated` audit record is appended, and only then
+  is the file swapped in. Tokens issued before this change cannot be edited.
+- **Unlimited rate limit.** Rate limit choices are 5, 10, 30, 60 or unlimited, stored as 0. An
+  older server reading a bundle with 0 denies every request (fails closed). The unattended
+  server refreshes a token's limit from the bundle on every request, so an edit applies at once.
+- **Credentials are ALL or SELECTED.** The issue form chooses either every AI-enabled entry or a
+  set ticked in a pop-up, with a second pop-up (`I`) showing all fields of an entry, password
+  masked, and marking the fields never copied into a bundle.
+- **Approval modal escapes non-ASCII.** Client name, program and argv are shown with every
+  non-ASCII character as `\uXXXX`, so the "does the whole command fit" check that gates
+  [1]/[2] behind the [V] full view measures what the terminal actually draws.
+
 ## Left to the builder
 
 - Module layout (one new file vs. a small package), as long as `vault_invaders.py` still
