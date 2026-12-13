@@ -47,7 +47,8 @@ def test_audit_only_from_event_list_without_confirmation():
 
 
 def test_tab_moves_between_agent_settings_rows(monkeypatch):
-    app = app_in("config", cfg_mode="agent", agent_cursor=0, cfg_error="", agent_prog_edit=None)
+    app = app_in("config", cfg_mode="agent", agent_cursor=0, cfg_error="", agent_prog_edit=None,
+                 _agent_state_cache=None)
     monkeypatch.setattr(app, "_agent_cfg", lambda: dict(vi.AGENT_DEFAULTS), raising=False)
     app._handle_agent_input(ord("\t"))
     assert app.agent_cursor == 1 and app.cfg_mode == "agent"

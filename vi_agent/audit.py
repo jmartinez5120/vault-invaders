@@ -38,6 +38,7 @@ COMPLETED = "completed"
 LISTED = "listed"
 REVOKED = "revoked"
 ISSUED = "issued"
+UPDATED = "updated"
 LOG_ROTATED = "log-rotated"
 
 GENESIS = "0" * 64

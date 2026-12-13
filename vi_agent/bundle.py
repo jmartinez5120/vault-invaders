@@ -84,16 +84,43 @@ def _keys(secret: bytes, token_id: str) -> "tuple[bytes, bytes]":
     return okm[:32], okm[32:]
 
 
-def write_bundle(header: BundleHeader, entries: "list[dict]", secret: bytes) -> Path:
-    ensure_agent_dir()
+def _seal(header: BundleHeader, entries: "list[dict]", secret: bytes) -> bytes:
     hdr = json.dumps(asdict(header), sort_keys=True).encode("utf-8")
     aad = MAGIC + struct.pack(">I", len(hdr)) + hdr
     key_aes, key_cha = _keys(secret, header.token_id)
     n1, n2 = os.urandom(NONCE_LEN), os.urandom(NONCE_LEN)
     ct1 = AESGCM(key_aes).encrypt(n1, json.dumps(entries).encode("utf-8"), aad)
     ct2 = ChaCha20Poly1305(key_cha).encrypt(n2, ct1, aad)
+    return aad + n1 + n2 + ct2
+
+
+def write_bundle(header: BundleHeader, entries: "list[dict]", secret: bytes) -> Path:
+    ensure_agent_dir()
     path = bundle_path(header.token_id)
-    write_private(path, aad + n1 + n2 + ct2)
+    write_private(path, _seal(header, entries, secret))
+    return path
+
+
+def replace_bundle(header: BundleHeader, entries: "list[dict]", secret: bytes,
+                   before_commit=None) -> Path:
+    """Rewrite an existing token's bundle atomically: a server opening it at
+    any moment sees either the old bundle or the new one, never a torn file.
+    before_commit() runs once the new bundle is on disk but not yet live; if
+    it raises, the old bundle stays and the exception propagates."""
+    ensure_agent_dir()
+    path = bundle_path(header.token_id)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        write_private(tmp, _seal(header, entries, secret))
+        if before_commit is not None:
+            before_commit()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 

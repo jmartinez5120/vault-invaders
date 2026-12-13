@@ -112,10 +112,10 @@ def test_issue_flow_stores_resolved_programs_and_shows_token(vi_home, monkeypatc
     hdr, ents = open_bundle(token)
     assert [e["system"] for e in ents] == ["db"]  # only flagged entries
     assert hdr.policy.allowed_programs and hdr.policy.allowed_programs[0].startswith("/")
-    # state persisted with the record, but never the token
+    # state persisted with the record; the token only inside the encrypted state
     st = vi.load_agent_state("master-pw-1")
-    assert st["tokens"][0]["name"] == "ci"
-    assert token not in json.dumps(st)
+    assert st["tokens"][0]["name"] == "ci" and st["tokens"][0]["token"] == token
+    assert token.encode() not in vi.agent_state_path().read_bytes()
     assert token not in (vi_home / "vault_invaders.conf").read_text()
     # leaving the screen zeroes the token buffer
     buf = app._agent_token_buf
@@ -494,3 +494,120 @@ def test_issue_checklist_arrow_keys_leave_list_at_edges(vi_home, monkeypatch):
     app.agent_issue["field"] = ei
     app._handle_agent_issue_input(ord("\t"))                 # Tab jumps to the next field directly
     assert app.agent_issue["field"] == ei + 1
+
+
+# ---- editing an existing token ----------------------------------------------
+
+def _issue_via_ui(vi, app, name="ci", programs="printenv"):
+    app._open_agent_issue()
+    app.agent_issue.update(name=name, programs=programs)
+    app._apply_agent_issue()
+    assert app.cfg_error == ""
+    token = app._agent_token_buf.decode()
+    app.handle_config_input(27)  # leave the token screen -> Agent Access
+    assert app.cfg_mode == "agent"
+    return token
+
+
+def _token_row(vi, k=0):
+    return len(vi.AGENT_ROWS) + k
+
+
+def test_cursor_moves_onto_active_token_rows(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    _issue_via_ui(vi, app, "one"); _issue_via_ui(vi, app, "two")
+    app.agent_cursor = len(vi.AGENT_ROWS) - 1
+    for _ in range(5):
+        app._handle_agent_input(vi.curses.KEY_DOWN)
+    assert app.agent_cursor == _token_row(vi, 1)  # stops on the last token
+
+
+def test_enter_on_token_opens_prefilled_edit_form(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    _issue_via_ui(vi, app, "ci", "printenv")
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    f = app.agent_issue
+    assert app.cfg_mode == "agent_issue" and f["edit_id"]
+    assert f["name"] == "ci" and f["ttl"] == "keep"
+    assert f["selected"] == set(vi.flagged_entry_indices(app._entry_index))
+    assert f["programs"].endswith("printenv")  # resolved absolute path
+    assert app._issue_ttl_keys() == ["keep"] + vi.TTL_KEYS
+
+
+def test_edit_saves_in_place_and_token_keeps_working(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    token = _issue_via_ui(vi, app, "ci", "printenv")
+    before = open_bundle(token)[0]
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    app.agent_issue["name"] = "ci-renamed"
+    app._toggle_issue_entry(1)  # untick db, keep api
+    app._apply_agent_issue()
+    assert app.cfg_error == "" and app.cfg_mode == "agent" and app.agent_issue == {}
+    hdr, ents = open_bundle(token)  # same token string, new contents
+    assert hdr.name == "ci-renamed" and [e["system"] for e in ents] == ["api"]
+    assert hdr.expires == before.expires  # "keep"
+    st = vi.load_agent_state("master-pw-1")
+    assert len(st["tokens"]) == 1 and st["tokens"][0]["name"] == "ci-renamed"
+
+
+def test_edit_new_expiry_and_settings_policy(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    token = _issue_via_ui(vi, app)
+    vi.save_config({"agent_unattended": True, "agent_rate_limit": 30})
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    fields = app._agent_issue_fields(app._agent_cfg())
+    app.agent_issue["field"] = fields.index("ttl")
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)  # keep -> 1h
+    assert app.agent_issue["ttl"] == vi.TTL_KEYS[0]
+    t0 = vi.time.time()
+    app._apply_agent_issue()
+    hdr = open_bundle(token)[0]
+    assert abs(hdr.expires - (t0 + vi.TTL_CHOICES[vi.TTL_KEYS[0]])) < 5
+    assert hdr.policy.rate_limit == 30  # current settings applied on save
+
+
+def test_edit_validation_error_keeps_form_and_token(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    token = _issue_via_ui(vi, app)
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    app.agent_issue["name"] = "  "
+    app._apply_agent_issue()
+    assert app.cfg_error.startswith("CANNOT SAVE") and app.cfg_mode == "agent_issue"
+    assert open_bundle(token)[0].name == "ci"
+
+
+def test_edit_token_issued_before_editing_existed(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    _issue_via_ui(vi, app)
+    del app.agent_state()["tokens"][0]["token"]
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    assert app.cfg_mode == "agent" and "ISSUE A NEW" in app.cfg_error
+
+
+def test_edit_audit_failure_changes_nothing(vi_home, monkeypatch):
+    import vault_invaders as vi
+    from vi_agent import audit as agent_audit
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    token = _issue_via_ui(vi, app)
+    app.agent_cursor = _token_row(vi)
+    app._handle_agent_input(ord("\n"))
+    app.agent_issue["name"] = "renamed"
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(agent_audit, "append", full)
+    app._apply_agent_issue()
+    assert "CANNOT SAVE" in app.cfg_error and app.cfg_mode == "agent_issue"
+    assert open_bundle(token)[0].name == "ci"
+    assert app.agent_state()["tokens"][0]["name"] == "ci"

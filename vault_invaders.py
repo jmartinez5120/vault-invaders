@@ -63,7 +63,7 @@ from vi_agent.bundle import bundle_path
 from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir, socket_path
 from vi_agent.tokens import (
     TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
-    revoke_token, token_status,
+    revoke_token, token_status, update_token,
 )
 from vi_agent.audit import generate_keypair, write_public_key
 from vi_agent import audit as agent_audit
@@ -374,12 +374,19 @@ def format_countdown(seconds: float) -> str:
         return f"{h}h {m:02d}m"
     return f"{m}m"
 
+def active_tokens(state: "dict | None", now: "float | None" = None) -> "list[dict]":
+    """The active token records, in issue order (the ACTIVE TOKENS list)."""
+    if state is None:
+        return []
+    now = time.time() if now is None else now
+    return [r for r in state.get("tokens", []) if token_status(r, now) == "active"]
+
 def active_token_rows(state: dict, now: "float | None" = None) -> "list[tuple[str, str, bool]]":
     """(name, time left, unrestricted) for each active token."""
     now = time.time() if now is None else now
     return [(str(r.get("name", "")), format_countdown(r["expires"] - now),
              r.get("allowed_programs") is None)
-            for r in state.get("tokens", []) if token_status(r, now) == "active"]
+            for r in active_tokens(state, now)]
 
 def _safe_text(text) -> str:
     """Untrusted text (from an agent) made safe to draw: no control characters."""
@@ -476,7 +483,7 @@ AUDIT_DENIED_CLASS = frozenset({
 AUDIT_ALLOWED_CLASS = frozenset({agent_audit.ALLOWED_ONCE, agent_audit.ALLOWED_SESSION})
 AUDIT_DIM_CLASS = frozenset({agent_audit.LISTED, agent_audit.COMPLETED})
 # Bookkeeping, not agent requests: not counted as "requests today".
-AUDIT_NOT_REQUESTS = frozenset({agent_audit.COMPLETED, agent_audit.ISSUED,
+AUDIT_NOT_REQUESTS = frozenset({agent_audit.COMPLETED, agent_audit.ISSUED, agent_audit.UPDATED,
                                 agent_audit.REVOKED, agent_audit.LOG_ROTATED})
 AUDIT_MODES = ["interactive", "unattended"]
 
@@ -2156,6 +2163,8 @@ class VaultApp:
         state = self._agent_state_cache
         rows = active_token_rows(state) if state is not None else []
         self.s(row, x+2, f"ACTIVE TOKENS ({len(rows)})", curses.color_pair(C_DIM))
+        if rows:
+            self.s(row, x+22, "↓ select · ENTER edits", curses.color_pair(C_DIM))
         row += 1
         if self._agent_footer_err:
             self.s(row, x+4, self._agent_footer_err[:w-8], curses.color_pair(C_RED))
@@ -2170,7 +2179,11 @@ class VaultApp:
                 self.s(row, x+4, f"+{len(rows) - ti} more (see AUDIT tab)", curses.color_pair(C_DIM))
                 row += 1
                 break
-            self.s(row, x+4, name[:24], curses.color_pair(C_GREEN))
+            tsel = self.agent_cursor == len(AGENT_ROWS) + ti
+            tattr = curses.color_pair(C_GREEN) | (curses.A_BOLD if tsel else 0)
+            self.s(row, x+2, "▸ " if tsel else "  ", tattr)
+            self.s(row, x+4, _safe_text(name)[:24], tattr)
+            self.zone(row, x+2, 1, w-4, "agent_token", ti)
             self.s(row, x+30, f"expires in {left}", curses.color_pair(C_DIM))
             if unrestricted:
                 self.s(row, x+50, "UNRESTRICTED", curses.color_pair(C_RED)|curses.A_BOLD)
@@ -2180,7 +2193,12 @@ class VaultApp:
     def draw_agent_issue(self, row, x, w):
         st = self._agent_cfg()
         f = self.agent_issue
-        self.s(row, x+2, "ISSUE UNATTENDED TOKEN", curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        editing = f.get("edit_id") is not None
+        self.s(row, x+2, "EDIT TOKEN" if editing else "ISSUE UNATTENDED TOKEN",
+               curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        if editing:
+            self.s(row, x+14, "same token string; saving rewrites what it can do",
+                   curses.color_pair(C_DIM))
         row += 2
         flagged = flagged_entry_indices(self._entry_index)
         unattended = agent_flag(st, "agent_unattended")
@@ -2211,8 +2229,8 @@ class VaultApp:
         row += 2
         label("ttl", "EXPIRES IN", row)
         ox = vx
-        for k in TTL_KEYS:
-            padded = f" {k} "
+        for k in self._issue_ttl_keys():
+            padded = f" keep ({f['keep_left']}) " if k == "keep" else f" {k} "
             a = curses.color_pair(C_GREEN_INV)|curses.A_BOLD if f["ttl"] == k else curses.color_pair(C_DIM)
             self.s(row, ox, padded, a)
             self.zone(row, ox, 1, len(padded), "agent_issue_ttl", k)
@@ -2264,7 +2282,8 @@ class VaultApp:
             row += 2
         reveal = "ON" if agent_flag(st, "agent_allow_reveal") else "off"
         pol = issue_policy(st, None)
-        self.s(row, lx, f"POLICY  raw reveal {reveal} · {pol['rate_limit']} req/min · frozen into the token"[:w-8],
+        how = "applied to the token on save" if editing else "frozen into the token"
+        self.s(row, lx, f"POLICY  raw reveal {reveal} · {pol['rate_limit']} req/min · {how}"[:w-8],
                curses.color_pair(C_RED) if reveal == "ON" else curses.color_pair(C_DIM))
         row += 2
         if f.get("warnings"):
@@ -2273,12 +2292,13 @@ class VaultApp:
                 row += 1
             self.s(row, lx, ("Allows: " + ", ".join(f["resolved"] or []))[:w-8], curses.color_pair(C_RED))
             row += 1
-            self.s(row, lx, "Press ENTER again to issue anyway.", curses.color_pair(C_RED))
+            self.s(row, lx, f"Press ENTER again to {'save' if editing else 'issue'} anyway.",
+                   curses.color_pair(C_RED))
             row += 2
         a = curses.color_pair(C_CYAN)|curses.A_BOLD
         if cur == "issue":
             a |= curses.A_REVERSE
-        self.s(row, lx, "[ENTER] Issue", a)
+        self.s(row, lx, "[ENTER] Save " if editing else "[ENTER] Issue", a)
         self.zone(row, lx, 1, 13, "agent_issue_go")
         self.s(row, x+22, "[ESC] Back", curses.color_pair(C_DIM))
         self.zone(row, x+22, 1, 10, "agent_back")
@@ -2881,15 +2901,22 @@ class VaultApp:
             elif 32 <= key < 127 and len(self.agent_prog_edit) < 300:
                 self.agent_prog_edit += chr(key)
             return
+        # Rows 0..len(AGENT_ROWS)-1 are settings; after them come the active tokens.
+        last = len(AGENT_ROWS) - 1 + len(active_tokens(self._agent_state_cache))
+        self.agent_cursor = min(self.agent_cursor, last)
+        on_token = self.agent_cursor >= len(AGENT_ROWS)
         if key == 27:
             self.cfg_mode = "menu"; self.cfg_error = ""
         elif key in (curses.KEY_UP, curses.KEY_BTAB):
             self.agent_cursor = max(0, self.agent_cursor - 1)
         elif key in (curses.KEY_DOWN, ord("\t")):
-            self.agent_cursor = min(len(AGENT_ROWS) - 1, self.agent_cursor + 1)
+            self.agent_cursor = min(last, self.agent_cursor + 1)
         elif key in (ord("\n"), ord(" ")):
-            self._activate_agent_row(self.agent_cursor, 1)
-        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            if on_token:
+                self._open_agent_edit(self.agent_cursor - len(AGENT_ROWS))
+            else:
+                self._activate_agent_row(self.agent_cursor, 1)
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT) and not on_token:
             if AGENT_ROWS[self.agent_cursor] not in ("agent_default_programs", "issue"):
                 self._activate_agent_row(self.agent_cursor, 1 if key == curses.KEY_RIGHT else -1)
 
@@ -2924,7 +2951,7 @@ class VaultApp:
         elif key == ord("\n"):
             self._apply_agent_issue()
         elif cur == "ttl" and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
-            f["ttl"] = cycle_choice(TTL_KEYS, f["ttl"], 1 if key == curses.KEY_RIGHT else -1)
+            f["ttl"] = cycle_choice(self._issue_ttl_keys(), f["ttl"], 1 if key == curses.KEY_RIGHT else -1)
         elif cur in ("name", "programs"):
             limit = 40 if cur == "name" else 300
             if key in (127, curses.KEY_BACKSPACE, 8):
@@ -3572,6 +3599,36 @@ class VaultApp:
             return ["name", "ttl", "entries", "programs", "issue"]
         return ["name", "ttl", "entries", "issue"]
 
+    def _issue_ttl_keys(self) -> list:
+        """Expiry choices: editing adds "keep" (the token's current expiry) first."""
+        return (["keep"] if self.agent_issue.get("edit_id") is not None else []) + TTL_KEYS
+
+    def _open_agent_edit(self, k: int):
+        """Edit form for the k-th active token, pre-filled from its record."""
+        toks = active_tokens(self._agent_state_cache)
+        if not 0 <= k < len(toks):
+            return
+        rec = toks[k]
+        if not rec.get("token"):
+            self.cfg_error = (f"'{_safe_text(rec.get('name', ''))}' WAS ISSUED BEFORE TOKENS COULD BE "
+                              "EDITED: ISSUE A NEW ONE AND REVOKE THIS ONE (AUDIT TAB)")
+            return
+        # Compare with the index's defaults (see _make_index): records keep raw values.
+        def ident(e):
+            return (e.get("system") or "", e.get("username") or "",
+                    "DEV" if e.get("env") is None else e.get("env"))
+        covered = {ident(e) for e in rec.get("entries", [])}
+        selected = {i for i in flagged_entry_indices(self._entry_index)
+                    if ident(self._entry_index[i]) in covered}
+        self.agent_issue = {
+            "name": str(rec.get("name", "")), "ttl": "keep", "field": 0,
+            "programs": ", ".join(str(p) for p in rec.get("allowed_programs") or []),
+            "resolved": None, "warnings": [], "selected": selected, "ent_cursor": 0,
+            "edit_id": rec["id"], "keep_left": format_countdown(rec["expires"] - time.time()),
+        }
+        self.cfg_mode = "agent_issue"
+        self.cfg_error = ""
+
     def _open_agent_issue(self):
         progs = self._agent_cfg().get("agent_default_programs")
         self.agent_issue = {
@@ -3618,6 +3675,9 @@ class VaultApp:
         except Exception as e:
             self.cfg_error = f"AGENT STATE UNAVAILABLE: {e}"
             return
+        if f.get("edit_id") is not None:
+            self._apply_agent_edit(state, f, idxs, issue_policy(st, resolved))
+            return
         n_before = len(state.get("tokens", []))
         entries = [self._decrypt_entry(i) for i in idxs]
         token, err, persist = None, "", True
@@ -3645,6 +3705,28 @@ class VaultApp:
             return
         self._show_agent_token(token)
         token = None
+
+    def _apply_agent_edit(self, state: dict, f: dict, idxs: list, policy: dict):
+        """Save the edit form: rewrite the token's bundle in place (all or nothing)."""
+        name = f["name"].strip()
+        ttl = None if f["ttl"] == "keep" else f["ttl"]
+        entries = [self._decrypt_entry(i) for i in idxs]
+        try:
+            update_token(state, f["edit_id"], name, ttl, entries, **policy)
+        except Exception as e:
+            self.cfg_error = f"CANNOT SAVE: {e}"  # nothing changed
+            return
+        finally:
+            entries.clear()
+            del entries
+        perr = self._persist_agent_state_safely()
+        self.agent_issue = {}
+        self.cfg_mode = "agent"
+        if perr:
+            # The bundle already holds the new policy; only the list shown here may lag.
+            self.cfg_error = f"TOKEN UPDATED, BUT {perr}"
+        else:
+            self.toast(f"TOKEN '{_safe_text(name)[:24]}' UPDATED")
 
     def _revoke_new_token(self, state: dict, n_before: int,
                           why: str = "AUDIT LOG UNAVAILABLE") -> "str | None":
@@ -4315,6 +4397,9 @@ class VaultApp:
         elif action == "agent_row":
             self.agent_cursor = data
             self._activate_agent_row(data, 1)
+        elif action == "agent_token":
+            self.agent_cursor = len(AGENT_ROWS) + data
+            self._open_agent_edit(data)
         elif action == "agent_issue_field":
             self.agent_issue["field"] = data
         elif action == "agent_issue_ttl":

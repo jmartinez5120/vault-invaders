@@ -22,6 +22,15 @@ def test_audit_summary_today():
     assert vi.audit_summary(recs, now) == "2 agents · 2 requests today · 1 denied"
 
 
+def test_token_bookkeeping_not_counted_as_requests():
+    import vault_invaders as vi, time
+    now = time.time()
+    book = [{"ts": now, "decision": d, "mode": "unattended", "token_id": "t"}
+            for d in (audit.ISSUED, audit.UPDATED, audit.REVOKED)]
+    recs = [dict(r, ts=now) for r in R] + book
+    assert "2 requests today" in vi.audit_summary(recs, now)
+
+
 # ---- more helper tests ------------------------------------------------------
 
 def test_filter_audit_decision_and_combined():
