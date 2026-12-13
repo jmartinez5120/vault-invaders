@@ -19,6 +19,17 @@ A terminal-based password manager with arcade-style UI and strong encryption.
 - **SHAKE-256** key expansion (SHA-3 sponge)
 - **AES-256-GCM** (layer 1)
 - **ChaCha20-Poly1305** (layer 2 - defense in depth)
+- **X25519 + ML-KEM-1024** hybrid key exchange for the Agent Access audit log
+
+**Post-quantum status.** The vault, the agent state and agent token bundles use only symmetric
+cryptography with 256-bit keys. The best known quantum attack on these (Grover's algorithm) about
+halves their effective strength, which leaves roughly 128 bits: still out of reach. The audit log
+is the one part that uses public-key cryptography, because agent processes must be able to add
+records they cannot read back. Each record is encrypted with a key derived from **both** an
+X25519 exchange and an ML-KEM-1024 encapsulation (NIST FIPS 203). A record stays confidential as
+long as either one holds, so a future quantum computer that breaks X25519 cannot read logs copied
+today. Installs created before this change keep their X25519 key and gain an ML-KEM key the first
+time the vault is unlocked: older records stay readable, and new ones are hybrid.
 
 ## Features
 
@@ -74,7 +85,7 @@ bash install.sh
 git clone https://github.com/jmartinez5120/vault-invaders.git
 cd vault-invaders
 python3 -m venv .venv
-.venv/bin/pip install cryptography==46.0.6 argon2-cffi==25.1.0 mcp==2.3.0
+.venv/bin/pip install cryptography==51.0.1 argon2-cffi==25.1.0 mcp==2.3.0
 .venv/bin/python3 vault_invaders.py
 ```
 
@@ -221,7 +232,7 @@ the secret, which is why the allowlist, not redaction, is the real control.
 
 Every request, allowed or denied, is written to `~/.vault_invaders/audit.log`. Records hold the
 time, mode, client name, pid, token, tool, entry, command and decision. **Never a secret value.**
-Each record is encrypted to an audit public key whose private half is protected by your master
+Each record is encrypted to an audit public key (hybrid X25519 + ML-KEM-1024) whose private half is protected by your master
 password, so the agent processes that append to the log cannot read it. Each line also carries
 the hash of the previous one: the AUDIT tab verifies the chain and warns if the log was tampered
 with, truncated or replaced (`A` acknowledges and starts a new log, archiving the old file).

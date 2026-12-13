@@ -280,6 +280,13 @@ Changes made after the original design, on the same branch:
   non-ASCII character as `\uXXXX`, so the "does the whole command fit" check that gates
   [1]/[2] behind the [V] full view measures what the terminal actually draws.
 
+- **Post-quantum audit log.** Records are sealed with a hybrid of X25519 and ML-KEM-1024
+  (`cryptography` raised to 51.0.1): both shared secrets feed HKDF, so a record stays secret
+  while either algorithm holds. New record version `v: 2`; `v: 1` (X25519 only) stays readable
+  because the upgrade keeps the X25519 half and adds an ML-KEM seed (private key 32 → 96 bytes,
+  `audit.pub` 32 → 1600 bytes). The TUI saves the upgraded key before switching `audit.pub`,
+  so nothing is ever sealed to a key that was not saved.
+
 ## Left to the builder
 
 - Module layout (one new file vs. a small package), as long as `vault_invaders.py` still
