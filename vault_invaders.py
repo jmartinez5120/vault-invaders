@@ -2210,6 +2210,32 @@ class VaultApp:
         if cur == "ttl":
             self.s(row, ox+1, "← →", curses.color_pair(C_DIM))
         row += 2
+        label("entries", "CREDENTIALS", row)
+        sel = f.get("selected", set(flagged))
+        n_sel = sum(1 for i in flagged if i in sel)
+        self.s(row, vx, f"{n_sel} of {len(flagged)} AI-enabled selected · SPACE toggles"[:max(1, w-26)],
+               curses.color_pair(C_DIM) if n_sel else curses.color_pair(C_RED))
+        row += 1
+        ec = min(f.get("ent_cursor", 0), len(flagged))
+        visible = 6  # rows of the checklist shown at once (ALL + entries), scrolled to the cursor
+        start = max(0, min(ec - visible + 1, len(flagged) + 1 - visible)) if len(flagged) + 1 > visible else 0
+        for r in range(start, min(len(flagged) + 1, start + visible)):
+            if r == 0:
+                on, text = n_sel == len(flagged), f"ALL ({len(flagged)})"
+            else:
+                e = self._entry_index[flagged[r - 1]]
+                on = flagged[r - 1] in sel
+                text = _safe_text(f"{e.get('system','')} / {e.get('username','')}  [{e.get('env','')}]")
+            a = curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM)
+            if cur == "entries" and r == ec:
+                a |= curses.A_REVERSE
+            self.s(row, vx, f"[{'x' if on else ' '}] {text}"[:max(1, w-26)], a)
+            self.zone(row, vx, 1, max(1, w-26), "agent_issue_entry", r)
+            row += 1
+        if start + visible < len(flagged) + 1:
+            self.s(row, vx, f"↓ {len(flagged) + 1 - start - visible} more", curses.color_pair(C_DIM))
+            row += 1
+        row += 1
         if "programs" in fields:
             label("programs", "ALLOWED PROGRAMS", row)
             pv = f["programs"]
@@ -2218,7 +2244,7 @@ class VaultApp:
             if cur == "programs":
                 self.s(row, vx+len(shown), "█", curses.color_pair(C_GREEN)|curses.A_BOLD)
             self.s(row+1, vx, ("comma-separated, e.g. psql, curl  ·  optional" if pv else
-                               "optional · empty = any program except shells/interpreters")[:max(1, w-vx-2)],
+                               "optional · empty = any program but shells")[:max(1, w-26)],
                    curses.color_pair(C_DIM))
             self.s(row+2, lx, ALLOWLIST_WARNING[:w-8], curses.color_pair(C_YELLOW))
             row += 4
@@ -2230,19 +2256,7 @@ class VaultApp:
         pol = issue_policy(st, None)
         self.s(row, lx, f"POLICY  raw reveal {reveal} · {pol['rate_limit']} req/min · frozen into the token"[:w-8],
                curses.color_pair(C_RED) if reveal == "ON" else curses.color_pair(C_DIM))
-        row += 1
-        self.s(row, lx, f"ENTRIES  {len(flagged)} flagged for agent access (read-only)", curses.color_pair(C_DIM))
-        row += 1
-        for n, i in enumerate(flagged):
-            if n == 4 and len(flagged) > 5:
-                self.s(row, lx+2, f"+{len(flagged) - 4} more", curses.color_pair(C_DIM))
-                row += 1
-                break
-            e = self._entry_index[i]
-            self.s(row, lx+2, f"{e.get('system','')} / {e.get('username','')}  [{e.get('env','')}]"[:w-10],
-                   curses.color_pair(C_GREEN))
-            row += 1
-        row += 1
+        row += 2
         if f.get("warnings"):
             for wmsg in f["warnings"]:
                 self.s(row, lx, f"⚠ {wmsg}"[:w-8], curses.color_pair(C_RED)|curses.A_BOLD)
@@ -2874,8 +2888,25 @@ class VaultApp:
         fields = self._agent_issue_fields(self._agent_cfg())
         f["field"] = min(f["field"], len(fields) - 1)
         cur = fields[f["field"]]
+        flagged = flagged_entry_indices(self._entry_index)
         if key == 27:
             self.cfg_mode = "agent"; self.cfg_error = ""; self.agent_issue = {}
+        elif cur == "entries" and key in (curses.KEY_DOWN, curses.KEY_UP, ord(" ")):
+            # Row 0 is ALL, rows 1..n are the AI-enabled entries.
+            n = len(flagged)
+            ec = min(f.get("ent_cursor", 0), n)
+            if key == curses.KEY_DOWN:
+                if ec < n:
+                    f["ent_cursor"] = ec + 1
+                else:
+                    f["field"] = (f["field"] + 1) % len(fields)
+            elif key == curses.KEY_UP:
+                if ec > 0:
+                    f["ent_cursor"] = ec - 1
+                else:
+                    f["field"] = (f["field"] - 1) % len(fields)
+            else:
+                self._toggle_issue_entry(ec)
         elif key in (curses.KEY_DOWN, ord("\t")):
             f["field"] = (f["field"] + 1) % len(fields)
         elif key in (curses.KEY_UP, curses.KEY_BTAB):
@@ -3514,10 +3545,22 @@ class VaultApp:
         else:
             self.toast(f"{count} TOKENS REVOKED")
 
+    def _toggle_issue_entry(self, row: int):
+        """Credentials checklist: row 0 toggles ALL, row k toggles the k-th AI-enabled entry."""
+        f = self.agent_issue
+        flagged = flagged_entry_indices(self._entry_index)
+        sel = f.setdefault("selected", set(flagged))
+        if row == 0:
+            f["selected"] = set() if sel >= set(flagged) else set(flagged)
+        elif 1 <= row <= len(flagged):
+            sel.symmetric_difference_update({flagged[row - 1]})
+        f["ent_cursor"] = row
+        self.cfg_error = ""
+
     def _agent_issue_fields(self, settings) -> list:
         if agent_flag(settings, "agent_restrict_commands"):
-            return ["name", "ttl", "programs", "issue"]
-        return ["name", "ttl", "issue"]
+            return ["name", "ttl", "entries", "programs", "issue"]
+        return ["name", "ttl", "entries", "issue"]
 
     def _open_agent_issue(self):
         progs = self._agent_cfg().get("agent_default_programs")
@@ -3525,6 +3568,8 @@ class VaultApp:
             "name": "", "ttl": TTL_KEYS[0], "field": 0,
             "programs": ", ".join(str(p) for p in progs) if isinstance(progs, list) else "",
             "resolved": None, "warnings": [],
+            # credentials checklist: every AI-enabled entry ticked ("ALL") by default
+            "selected": set(flagged_entry_indices(self._entry_index)), "ent_cursor": 0,
         }
         self.cfg_mode = "agent_issue"
         self.cfg_error = ""
@@ -3539,6 +3584,11 @@ class VaultApp:
         idxs = flagged_entry_indices(self._entry_index)
         if not idxs:
             self.cfg_error = "NO ENTRIES FLAGGED FOR AGENT ACCESS"
+            return
+        selected = f.get("selected")
+        idxs = [i for i in idxs if selected is None or i in selected]
+        if not idxs:
+            self.cfg_error = "SELECT AT LEAST ONE CREDENTIAL"
             return
         resolved = None
         if agent_flag(st, "agent_restrict_commands"):
@@ -4260,6 +4310,9 @@ class VaultApp:
         elif action == "agent_issue_ttl":
             self.agent_issue["ttl"] = data
             self.agent_issue["field"] = 1
+        elif action == "agent_issue_entry":
+            self.agent_issue["field"] = self._agent_issue_fields(self._agent_cfg()).index("entries")
+            self._toggle_issue_entry(data)
         elif action == "agent_issue_go":
             self._apply_agent_issue()
         elif action == "agent_back":

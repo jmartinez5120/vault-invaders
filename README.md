@@ -149,6 +149,8 @@ Use the virtualenv's Python (the one `install.sh` created), since it has the `mc
 **Unattended.** Turn on *Unattended mode*, then choose **[ISSUE TOKEN]**:
 
 1. Give the token a name (e.g. `trading-bot`) and an expiry: 1h, 8h, 24h, 7d or 30d.
+   Under **CREDENTIALS**, tick which AI-enabled entries the token covers (SPACE toggles; **ALL**
+   is ticked by default). Only the ticked entries are copied into the token.
 2. Optionally list the allowed programs, comma-separated (e.g. `psql, aws, /usr/bin/curl`). Left
    empty, the token may run any program except shells and interpreters. Each listed name is
    resolved to an absolute path when you issue the token. Shells, interpreters and wrappers

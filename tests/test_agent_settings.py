@@ -431,3 +431,66 @@ def test_secure_cleanup_survives_clipboard_failure(vi_home, monkeypatch):
     monkeypatch.setattr(vi.subprocess, "run", boom)
     app._secure_cleanup()
     assert app.master_pw == ""
+
+
+# ---- credentials checklist on the issue screen -------------------------------
+
+THREE = [{"system": "db", "username": "u", "password": "pw-db-123", "agent_access": True},
+         {"system": "web", "username": "w", "password": "pw-web-123", "agent_access": False},
+         {"system": "api", "username": "a", "password": "pw-api-123", "agent_access": True}]
+
+
+def test_issue_checklist_defaults_to_all_flagged(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    assert app.agent_issue["selected"] == set(vi.flagged_entry_indices(app._entry_index))
+    assert len(app.agent_issue["selected"]) == 2
+    assert "entries" in app._agent_issue_fields(app._agent_cfg())
+
+
+def test_issue_only_checked_credentials_go_into_token(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue.update(name="one", programs="printenv")
+    fields = app._agent_issue_fields(app._agent_cfg())
+    app.agent_issue["field"] = fields.index("entries")
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)   # cursor: ALL -> first entry (db)
+    app._handle_agent_issue_input(ord(" "))             # untick db
+    assert app.agent_issue["field"] == fields.index("entries")
+    app._apply_agent_issue()
+    assert app.cfg_error == ""
+    _, ents = open_bundle(app._agent_token_buf.decode())
+    assert [e["system"] for e in ents] == ["api"]
+
+
+def test_issue_all_row_toggles_everything_and_empty_is_refused(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    app.agent_issue.update(name="none", programs="printenv")
+    app._toggle_issue_entry(0)                 # ALL off
+    assert app.agent_issue["selected"] == set()
+    app._apply_agent_issue()
+    assert app.cfg_error == "SELECT AT LEAST ONE CREDENTIAL" and app.cfg_mode == "agent_issue"
+    app._toggle_issue_entry(2)                 # tick just api
+    app._toggle_issue_entry(0)                 # not all ticked -> ALL ticks everything
+    assert len(app.agent_issue["selected"]) == 2
+
+
+def test_issue_checklist_arrow_keys_leave_list_at_edges(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    fields = app._agent_issue_fields(app._agent_cfg())
+    ei = fields.index("entries")
+    app.agent_issue["field"] = ei
+    app._handle_agent_issue_input(vi.curses.KEY_UP)          # at ALL: Up leaves to the previous field
+    assert app.agent_issue["field"] == ei - 1
+    app.agent_issue["field"], app.agent_issue["ent_cursor"] = ei, 2
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)        # at last entry: Down leaves to the next field
+    assert app.agent_issue["field"] == ei + 1
+    app.agent_issue["field"] = ei
+    app._handle_agent_issue_input(ord("\t"))                 # Tab jumps to the next field directly
+    assert app.agent_issue["field"] == ei + 1
