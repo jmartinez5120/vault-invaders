@@ -2509,6 +2509,21 @@ class VaultApp:
         self.scr.refresh()
 
     # ── Input handlers ──────────────────────────────────────────────
+    def _tab_switches_tabs(self) -> bool:
+        """Tab/Shift-Tab change the top tab only while browsing. Inside a screen
+        that is being filled in or confirmed, Tab belongs to that screen."""
+        m = self.mode
+        if m in ("form", "notes_editor", "password_gen", "confirm_delete"):
+            return False
+        if m == "config":
+            return getattr(self, "cfg_mode", "menu") == "menu"
+        if m == "import":
+            return getattr(self, "import_preview", None) is None
+        if m == "audit":
+            v = getattr(self, "audit_view", None)
+            return v is None or (v.get("confirm") is None and v.get("panel") == "events")
+        return True
+
     def handle_tabs_input(self, key):
         """Tab bar is focused. ←→/Tab switch tabs, Enter/↓ dives into content."""
         if key in (curses.KEY_LEFT, curses.KEY_BTAB):
@@ -2840,9 +2855,9 @@ class VaultApp:
             return
         if key == 27:
             self.cfg_mode = "menu"; self.cfg_error = ""
-        elif key == curses.KEY_UP:
+        elif key in (curses.KEY_UP, curses.KEY_BTAB):
             self.agent_cursor = max(0, self.agent_cursor - 1)
-        elif key == curses.KEY_DOWN:
+        elif key in (curses.KEY_DOWN, ord("\t")):
             self.agent_cursor = min(len(AGENT_ROWS) - 1, self.agent_cursor + 1)
         elif key in (ord("\n"), ord(" ")):
             self._activate_agent_row(self.agent_cursor, 1)
@@ -2857,9 +2872,9 @@ class VaultApp:
         cur = fields[f["field"]]
         if key == 27:
             self.cfg_mode = "agent"; self.cfg_error = ""; self.agent_issue = {}
-        elif key == curses.KEY_DOWN:
+        elif key in (curses.KEY_DOWN, ord("\t")):
             f["field"] = (f["field"] + 1) % len(fields)
-        elif key == curses.KEY_UP:
+        elif key in (curses.KEY_UP, curses.KEY_BTAB):
             f["field"] = (f["field"] - 1) % len(fields)
         elif key == ord("\n"):
             self._apply_agent_issue()
@@ -4342,11 +4357,11 @@ class VaultApp:
                             self.cursor = min(len(its)-1, self.cursor+1) if its else 0
                 except curses.error:
                     pass
-            elif key == ord("\t") and self.mode not in ("form", "notes_editor", "password_gen"):
+            elif key == ord("\t") and self._tab_switches_tabs():
                 self.tab = (self.tab + 1) % len(TABS)
                 self.mode = "tabs"
                 self.search = ""
-            elif key == curses.KEY_BTAB and self.mode not in ("form", "notes_editor", "password_gen"):
+            elif key == curses.KEY_BTAB and self._tab_switches_tabs():
                 self.tab = (self.tab - 1) % len(TABS)
                 self.mode = "tabs"
                 self.search = ""
