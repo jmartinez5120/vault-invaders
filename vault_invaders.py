@@ -385,6 +385,16 @@ def _safe_text(text) -> str:
     """Untrusted text (from an agent) made safe to draw: no control characters."""
     return "".join(c if c.isprintable() else "?" for c in str(text))
 
+def _ascii_text(text) -> str:
+    """Untrusted text made safe to draw AND measure: no control characters,
+    and every non-ASCII character shown as \\uXXXX / \\UXXXXXXXX. Wide (2-column)
+    and zero-width characters otherwise make len() disagree with what the
+    terminal draws, so wrapping by len() could clip part of a command off
+    screen while reporting that everything was shown."""
+    return "".join(c if c.isascii() else
+                   (f"\\u{ord(c):04x}" if ord(c) <= 0xFFFF else f"\\U{ord(c):08x}")
+                   for c in _safe_text(text))
+
 def ellipsize(text: str, width: int) -> str:
     """Cut text to width columns, marking the cut with an ellipsis."""
     width = max(1, width)
@@ -413,8 +423,8 @@ def fit_wrapped(blocks: "list[tuple[str, str]]", width: int,
 
 def agent_command_blocks(m) -> "list[tuple[str, str]]":
     """The program and argv of a request, made safe to draw."""
-    return [("  program: ", _safe_text(m.program or "?")),
-            ("  $ ", _safe_text(shlex.join(m.argv or [])))]
+    return [("  program: ", _ascii_text(m.program or "?")),
+            ("  $ ", _ascii_text(shlex.join(m.argv or [])))]
 
 def agent_modal_layout(m, queued: int, armed: bool, viewed: bool, h: int, w: int,
                        nudged: bool = False) -> "tuple[int, list[tuple[str, str]], int]":
@@ -428,7 +438,7 @@ def agent_modal_layout(m, queued: int, armed: bool, viewed: bool, h: int, w: int
     target = f"{e.get('system', '')} / {e.get('username', '')}"
     if e.get("env") is not None:
         target += f"  [{e.get('env')}]"
-    head = [(f"{m.client} (pid {m.pid}) wants:", "green")]
+    head = [(f"{_ascii_text(m.client)} (pid {m.pid}) wants:", "green")]
     if reveal:
         head.append(("  ⚠ REVEAL RAW SECRET", "alert"))
     head.append((f"  {m.tool}  {target}", "alert" if reveal else "cyan"))
@@ -637,11 +647,11 @@ def clear_clipboard_now() -> None:
     """Empty the clipboard (best effort, never raises)."""
     try:
         if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=b"", check=True)
+            subprocess.run(["pbcopy"], input=b"", check=True, timeout=2)
         elif sys.platform.startswith("linux"):
             for cmd in [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["wl-copy", "--clear"]]:
                 try:
-                    subprocess.run(cmd, input=b"", check=True)
+                    subprocess.run(cmd, input=b"", check=True, timeout=2)
                     return
                 except FileNotFoundError:
                     continue

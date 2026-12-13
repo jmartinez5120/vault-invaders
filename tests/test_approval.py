@@ -571,3 +571,65 @@ def test_deny_from_full_view(app, audit_priv):
     app._agent_modal_key(ord("V")); app._agent_modal_key(ord("3")); app._agent_pump()
     assert app.agent_modal is None and r.response["ok"] is False
     assert _records(audit_priv)[-1]["decision"] == DENIED
+
+
+# ---- wide / non-ASCII characters cannot hide part of the command ------------
+
+def _cols(text):
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def test_modal_layout_wide_chars_never_exceed_box_width():
+    """Fullwidth characters take two columns each but count as one in len():
+    unescaped, a row could spill past the box and be clipped while
+    hidden == 0, letting [1]/[2] allow a command that was never fully shown."""
+    import vault_invaders as vi
+    m = _req(argv=["printenv", "ｘ" * 70 + "TAIL_evil.example"])
+    _, lines, hidden = vi.agent_modal_layout(m, 0, True, False, 60, 80)
+    assert all(_cols(t) <= 62 for t, _ in lines)
+    text = "".join(t.strip() for t, _ in lines)
+    assert hidden > 0 or "TAIL_evil.example" in text
+
+
+def test_command_blocks_escape_non_ascii_but_keep_ascii():
+    import vault_invaders as vi
+    m = _req(argv=["psql", "-c", "select 'ｘ'", "café", "́", "\U0001F600"])
+    (_, prog), (_, cmd) = vi.agent_command_blocks(m)
+    assert cmd.isascii()
+    assert "\\uff58" in cmd and "caf\\u00e9" in cmd and "\\u0301" in cmd
+    assert "\\U0001f600" in cmd and "psql -c" in cmd
+
+
+def test_full_view_rows_are_ascii(app, audit_priv):
+    import vault_invaders as vi
+    m = _req(program="/usr/bin/ｐrintenv", argv=["printenv", "ｘ" * 300])
+    rows, _ = vi.fit_wrapped(vi.agent_command_blocks(m), 60, 10**9)
+    assert all(r.isascii() and len(r) <= 60 for r in rows)
+
+
+def test_modal_client_name_escaped():
+    import vault_invaders as vi
+    m = _req(argv=["printenv"])
+    m.client = "ｃｌａｕｄｅ" * 20
+    _, lines, _ = vi.agent_modal_layout(m, 0, True, False, 40, 80)
+    first = lines[0][0]
+    assert first.rstrip("…").isascii() and len(first) <= 62  # … = ellipsize's cut mark
+
+
+# ---- clipboard clear is bounded ---------------------------------------------
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_clear_clipboard_now_uses_timeout_and_never_raises(monkeypatch, platform):
+    import subprocess
+    import vault_invaders as vi
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(kw)
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+    monkeypatch.setattr(vi.sys, "platform", platform)
+    monkeypatch.setattr(vi.subprocess, "run", fake_run)
+    vi.clear_clipboard_now()  # must not raise
+    assert calls and all(0 < (kw.get("timeout") or 0) <= 5 for kw in calls)
