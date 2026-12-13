@@ -667,6 +667,26 @@ def clear_pending_clipboard() -> bool:
         clear_clipboard_now()
     return pending
 
+MAX_PASTE = 1 << 20  # 1 MiB: plenty for notes, bounds a runaway paste
+
+def sanitize_paste(text: str) -> str:
+    """Normalise pasted text for the notes editor: \\r\\n and \\r become \\n,
+    tabs become 4 spaces, other control characters are dropped."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return "".join(ch for ch in text
+                   if ch == "\n" or (ord(ch) >= 32 and not 0x7F <= ord(ch) <= 0x9F))
+
+def insert_text(lines: list, cy: int, cx: int, text: str) -> tuple:
+    """Insert (possibly multi-line) text at (cy, cx) in place; return new (cy, cx)."""
+    parts = text.split("\n")
+    head, tail = lines[cy][:cx], lines[cy][cx:]
+    if len(parts) == 1:
+        lines[cy] = head + parts[0] + tail
+        return cy, cx + len(parts[0])
+    lines[cy] = head + parts[0]
+    lines[cy + 1:cy + 1] = parts[1:-1] + [parts[-1] + tail]
+    return cy + len(parts) - 1, len(parts[-1])
+
 def read_from_clipboard() -> str:
     try:
         if sys.platform == "darwin":
@@ -953,6 +973,10 @@ class VaultApp:
 
     def _secure_cleanup(self):
         """Zero all sensitive data from memory on lock/quit."""
+        try:  # back to normal terminal mode (raw/bracketed paste are editor-only)
+            self._set_editor_terminal(False)
+        except Exception:
+            pass
         try:
             self.stop_agent_listener()  # first: no request may be served past this point
         except Exception:
@@ -1511,18 +1535,113 @@ class VaultApp:
         if self._notes_readonly:
             footer = "[C] Copy   [ESC] Close"
         else:
-            footer = "[ESC] Save   [CTRL+X] Cancel"
+            footer = "[ESC] Save   [CTRL+V] Paste   [CTRL+C] Copy all   [CTRL+X] Cancel"
+            if len(footer) > bw - 4:
+                footer = "ESC Save  ^V Paste  ^C Copy  ^X Cancel"
         self.s(by + bh - 1, bx + bw // 2 - len(footer) // 2, footer, curses.color_pair(C_DIM))
+
+    # ── Notes editor terminal mode + paste ──────────────────────────
+    def _set_editor_terminal(self, on: bool):
+        """Raw mode + bracketed paste while the notes editor is open, so
+        Ctrl+C / Ctrl+V reach us and a terminal paste arrives as one block."""
+        if getattr(self, "_editor_term_on", False) == on:
+            return
+        self._editor_term_on = on
+        try:
+            if on:
+                curses.raw()
+            else:
+                curses.noraw()
+                curses.cbreak()
+        except curses.error:
+            pass
+        try:
+            sys.stdout.write("\x1b[?2004h" if on else "\x1b[?2004l")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _read_bracketed_paste(self):
+        """Called after ESC. If ESC [200~ follows, read the pasted block up to
+        ESC [201~ and return it decoded; otherwise push the peeked keys back
+        and return None (a plain ESC)."""
+        self.scr.timeout(30)
+        got = []
+        try:
+            for want in b"[200~":
+                k = self.scr.getch()
+                if k != -1:
+                    got.append(k)
+                if k != want:
+                    for c in reversed(got):
+                        curses.ungetch(c)
+                    return None
+            buf, idle, end = bytearray(), 0, b"\x1b[201~"
+            while len(buf) < MAX_PASTE:
+                k = self.scr.getch()
+                if k == -1:
+                    idle += 1
+                    if idle >= 20:  # ~0.6 s of silence: terminator lost, stop
+                        break
+                    continue
+                idle = 0
+                if k == curses.KEY_ENTER:
+                    k = 10
+                if 0 <= k <= 255:
+                    buf.append(k)
+                    if buf.endswith(end):
+                        del buf[-len(end):]
+                        break
+            return buf.decode("utf-8", errors="replace")
+        finally:
+            self.scr.timeout(150)
+
+    def _read_utf8_tail(self, first: int) -> str:
+        """Typed non-ASCII arrives as UTF-8 bytes; collect the continuation bytes."""
+        need = 1 if first < 0xE0 else 2 if first < 0xF0 else 3
+        buf = bytearray([first])
+        self.scr.timeout(30)
+        try:
+            for _ in range(need):
+                k = self.scr.getch()
+                if not 0x80 <= k <= 0xBF:
+                    if k != -1:
+                        curses.ungetch(k)
+                    break
+                buf.append(k)
+        finally:
+            self.scr.timeout(150)
+        return buf.decode("utf-8", errors="replace")
+
+    def _notes_insert(self, text: str):
+        text = sanitize_paste(text)
+        if text:
+            self.notes_cy, self.notes_cx = insert_text(
+                self.notes_lines, self.notes_cy, self.notes_cx, text)
+
+    def _notes_copy_all(self):
+        if copy_to_clipboard("\n".join(self.notes_lines)):
+            self.toast("NOTES COPIED")
+        else:
+            self.toast("CLIPBOARD FAILED")
 
     def handle_notes_editor_input(self, key):
         lines = self.notes_lines
         cy, cx = self.notes_cy, self.notes_cx
 
-        if key == 27:  # ESC
+        if key == 27:  # ESC — or the start of a bracketed paste
+            if not self._notes_readonly:
+                pasted = self._read_bracketed_paste()
+                if pasted is not None:
+                    self._notes_insert(pasted)
+                    return
             if self._notes_readonly:
                 self._cancel_notes_editor()
             else:
                 self._save_notes_editor()
+            return
+        if key == 3:  # CTRL+C — copy all notes (editor and viewer)
+            self._notes_copy_all()
             return
         if self._notes_readonly:
             # View mode: scrolling and copy
@@ -1543,7 +1662,15 @@ class VaultApp:
             return
         if key == 24:  # CTRL+X — cancel
             self._cancel_notes_editor()
-        elif key == ord("\n"):  # Enter — new line
+        elif key == 22:  # CTRL+V — paste from the system clipboard
+            text = read_from_clipboard()
+            if text:
+                self._notes_insert(text)
+            else:
+                self.toast("CLIPBOARD EMPTY")
+        elif 0xC2 <= key <= 0xF4:  # first byte of a typed UTF-8 character
+            self._notes_insert(self._read_utf8_tail(key))
+        elif key in (ord("\n"), 13, curses.KEY_ENTER):  # Enter — new line (13 in raw mode)
             rest = lines[cy][cx:]
             lines[cy] = lines[cy][:cx]
             lines.insert(cy + 1, rest)
@@ -4171,6 +4298,8 @@ class VaultApp:
                 self._agent_pump()  # agent requests never count as activity
             except Exception:
                 self.toast("AGENT REQUEST ERROR")
+            # Raw mode + bracketed paste only while the notes editor owns the keyboard
+            self._set_editor_terminal(self.mode == "notes_editor" and self.agent_modal is None)
             self.draw()
             try:
                 key = self.scr.getch()
