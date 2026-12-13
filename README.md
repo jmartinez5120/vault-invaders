@@ -123,7 +123,7 @@ Other settings on the same screen:
 | Setting | Default | Meaning |
 |---|---|---|
 | Allow raw reveal | off | Enables the `get_secret` tool, which returns a value to the model. Interactive reveal requests are shown in red and can only be allowed once. |
-| Rate limit | 10 req/min | Per client connection (interactive) or per token (unattended). Requests over the limit are denied. |
+| Rate limit | 10 req/min | Per client connection (interactive) or per token (unattended). Requests over the limit are denied. Choices: 5, 10, 30, 60 or **unlimited** (no cap: a runaway agent can then make requests, and audit records, as fast as it likes). |
 | Approval timeout | 60 s | An approval modal left unanswered is denied. |
 | Restrict commands | on | Shells and interpreters (`bash`, `python`, `node`, `env`, ...) are blocked unless you list one yourself (you get a warning first). The allowed-programs list is **optional**: fill it in to limit a token to exactly those programs, or leave it empty to allow any other program. Off: new tokens may run any command, shells included; they are marked **UNRESTRICTED** in the token list and in the audit trail. |
 | Default programs | none | Pre-fills the allowed-programs field when you issue a token. |

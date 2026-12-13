@@ -1,4 +1,5 @@
-"""Per-key sliding-window rate limiter (60-second window)."""
+"""Per-key sliding-window rate limiter (60-second window). A limit of 0 means
+unlimited. `limit` may be changed on a live limiter (an edited token)."""
 import time
 from collections import deque
 from typing import Callable
@@ -13,6 +14,8 @@ class RateLimiter:
         self._hits: "dict[str, deque[float]]" = {}
 
     def allow(self, key: str) -> bool:
+        if self.limit == 0:
+            return True  # unlimited
         now = self.clock()
         hits = self._hits.setdefault(key, deque())
         while hits and now - hits[0] >= WINDOW:

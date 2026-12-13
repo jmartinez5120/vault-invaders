@@ -295,7 +295,7 @@ AGENT_DEFAULTS = {
     "agent_restrict_commands": True,
     "agent_default_programs": [],
 }
-RATE_LIMIT_CHOICES = [5, 10, 30, 60]
+RATE_LIMIT_CHOICES = [5, 10, 30, 60, 0]  # 0 = unlimited
 TIMEOUT_CHOICES = [30, 60, 120]
 TTL_KEYS = list(TTL_CHOICES)
 ANY_PROGRAM_LABEL = "ANY (no shells/interpreters)"
@@ -326,7 +326,11 @@ def agent_flag(settings: dict, key: str) -> bool:
     return settings.get(key) is True
 
 def _choice(value, choices, default):
-    return value if value in choices else default
+    # bool is an int (False == 0 == "unlimited"): never accept one as a choice.
+    return value if value in choices and not isinstance(value, bool) else default
+
+def rate_limit_label(n: int) -> str:
+    return "unlimited" if n == 0 else f"{n} req/min"
 
 def parse_programs(text: str) -> "list[str]":
     """Comma-separated program list -> stripped, de-duplicated, non-empty names."""
@@ -2131,7 +2135,9 @@ class VaultApp:
             self.s(row, x+4, AGENT_ROW_LABELS[key], base)
             if key == "agent_rate_limit":
                 v = _choice(st.get(key), RATE_LIMIT_CHOICES, AGENT_DEFAULTS[key])
-                self.s(row, vx, f"◂ {v} req/min ▸", base)
+                self.s(row, vx, f"◂ {rate_limit_label(v)} ▸", base)
+                if v == 0:
+                    self.s(row, vx+15, "no cap on agent requests", curses.color_pair(C_RED))
             elif key == "agent_approval_timeout":
                 v = _choice(st.get(key), TIMEOUT_CHOICES, AGENT_DEFAULTS[key])
                 self.s(row, vx, f"◂ {v} s ▸", base)
@@ -2283,7 +2289,7 @@ class VaultApp:
         reveal = "ON" if agent_flag(st, "agent_allow_reveal") else "off"
         pol = issue_policy(st, None)
         how = "applied to the token on save" if editing else "frozen into the token"
-        self.s(row, lx, f"POLICY  raw reveal {reveal} · {pol['rate_limit']} req/min · {how}"[:w-8],
+        self.s(row, lx, f"POLICY  raw reveal {reveal} · {rate_limit_label(pol['rate_limit'])} · {how}"[:w-8],
                curses.color_pair(C_RED) if reveal == "ON" else curses.color_pair(C_DIM))
         row += 2
         if f.get("warnings"):
@@ -3534,7 +3540,8 @@ class VaultApp:
             choices = RATE_LIMIT_CHOICES if key == "agent_rate_limit" else TIMEOUT_CHOICES
             new = cycle_choice(choices, self._agent_cfg().get(key), step)
             self._set_agent_config(key, new)
-            self.toast(f"{AGENT_ROW_LABELS[key].upper()}: {new}{' REQ/MIN' if key == 'agent_rate_limit' else ' S'}")
+            shown = rate_limit_label(new) if key == "agent_rate_limit" else f"{new} s"
+            self.toast(f"{AGENT_ROW_LABELS[key].upper()}: {shown.upper()}")
         else:
             self._toggle_agent_setting(key)
 

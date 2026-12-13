@@ -222,6 +222,7 @@ class UnattendedBackend:
             raise AccessDenied("raw reveal not allowed for this token")
         with _limiters_lock:
             limiter = _limiters.setdefault(tid, RateLimiter(policy.rate_limit))
+            limiter.limit = policy.rate_limit  # the bundle may have been edited since
             allowed = limiter.allow(tid)
         if not allowed:
             _audit_quiet(self._base(audit.RATE_LIMITED, ctx, tid))

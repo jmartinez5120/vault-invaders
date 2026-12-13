@@ -120,6 +120,28 @@ def test_unattended_rate_limited(monkeypatch):
     assert _decisions(priv)[-1] == RATE_LIMITED
 
 
+def test_unattended_unlimited_rate(monkeypatch):
+    _issue(monkeypatch, rate_limit=0)
+    for _ in range(15):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+
+
+def test_unattended_rate_limit_edit_applies_without_restart(monkeypatch):
+    """The server caches a limiter per token: an edited rate limit must still
+    take effect on the next request, not only after a server restart."""
+    from vi_agent.tokens import update_token
+    priv, pub = generate_keypair(); write_public_key(pub)
+    st = {"tokens": []}
+    tok = issue_token(st, "bot", "1h", E, False, 1, ["printenv"])
+    monkeypatch.setenv("VAULT_INVADERS_TOKEN", tok)
+    tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+    with pytest.raises(AccessDenied, match="rate-limited"):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+    update_token(st, st["tokens"][0]["id"], "bot", None, E, False, 0, ["printenv"])
+    for _ in range(5):
+        tool_run_with_secret("t", "pg", "u", ["printenv", "X"], {"X": "password"})
+
+
 def test_unattended_unknown_entry(token):
     with pytest.raises(AccessDenied, match="no matching entry"):
         tool_run_with_secret("t", "nope", "u", ["printenv"], {"X": "password"})

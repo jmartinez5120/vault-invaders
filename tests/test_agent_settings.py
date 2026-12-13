@@ -611,3 +611,24 @@ def test_edit_audit_failure_changes_nothing(vi_home, monkeypatch):
     assert "CANNOT SAVE" in app.cfg_error and app.cfg_mode == "agent_issue"
     assert open_bundle(token)[0].name == "ci"
     assert app.agent_state()["tokens"][0]["name"] == "ci"
+
+
+# ---- unlimited rate ----------------------------------------------------------
+
+def test_rate_limit_cycles_to_unlimited_and_policy_carries_zero(vi_home, monkeypatch):
+    import vault_invaders as vi
+    assert vi.RATE_LIMIT_CHOICES[-1] == 0
+    assert vi.rate_limit_label(0) == "unlimited" and vi.rate_limit_label(10) == "10 req/min"
+    app = _app(vi, vi_home, monkeypatch, cfg={"agent_unattended": True, "agent_rate_limit": 60})
+    ri = vi.AGENT_ROWS.index("agent_rate_limit")
+    app._activate_agent_row(ri, 1)          # 60 -> unlimited
+    assert app._agent_cfg()["agent_rate_limit"] == 0
+    assert vi.issue_policy(app._agent_cfg(), None)["rate_limit"] == 0
+    app._activate_agent_row(ri, 1)          # wraps back to 5
+    assert app._agent_cfg()["agent_rate_limit"] == 5
+
+
+def test_rate_limit_setting_rejects_bool():
+    import vault_invaders as vi
+    # False == 0 in Python: a corrupt config must not read as "unlimited".
+    assert vi.issue_policy({"agent_rate_limit": False}, None)["rate_limit"] == vi.AGENT_DEFAULTS["agent_rate_limit"]
