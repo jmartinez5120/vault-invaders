@@ -62,7 +62,7 @@ except ImportError:
 from vi_agent.bundle import bundle_path
 from vi_agent.paths import UnsafePathError, agent_state_path, ensure_agent_dir, socket_path
 from vi_agent.tokens import (
-    TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
+    BUNDLE_KEYS, TTL_CHOICES, IssueError, RevokeError, issue_token, resolve_allowlist, revoke_all,
     revoke_token, token_status, update_token,
 )
 from vi_agent.audit import generate_keypair, write_public_key
@@ -328,6 +328,29 @@ def agent_flag(settings: dict, key: str) -> bool:
 def _choice(value, choices, default):
     # bool is an int (False == 0 == "unlimited"): never accept one as a choice.
     return value if value in choices and not isinstance(value, bool) else default
+
+# Entry fields in the [i] info pop-up, in order. "shared" = copied into a token's bundle.
+_INFO_FIELDS = [("SYSTEM", "system", True), ("USERNAME", "username", True),
+                ("PASSWORD", "password", True), ("ENVIRONMENT", "env", True),
+                ("TAG", "tag", False), ("HOSTNAME", "hostname", False), ("PORT", "port", False),
+                ("URL", "url", False), ("DESCRIPTION", "description", False), ("NOTES", "notes", False)]
+
+def entry_info_lines(e: dict, show_password: bool) -> "list[tuple[str, str, bool]]":
+    """(label, value, shared with agents) for every field of an entry. The
+    first four always appear; optional fields only when set. The password is
+    masked (fixed width, so its length is not shown) unless show_password."""
+    out = []
+    for label, key, always in _INFO_FIELDS:
+        val = e.get(key)
+        if key == "env" and not val:
+            val = "DEV"
+        val = "" if val is None else str(val)
+        if not val and not always:
+            continue
+        if key == "password" and not show_password:
+            val = "••••••••" if val else ""
+        out.append((label, val, key in BUNDLE_KEYS))
+    return out
 
 def rate_limit_label(n: int) -> str:
     return "unlimited" if n == 0 else f"{n} req/min"
@@ -2245,31 +2268,31 @@ class VaultApp:
             self.s(row, ox+1, "← →", curses.color_pair(C_DIM))
         row += 2
         label("entries", "CREDENTIALS", row)
-        sel = f.get("selected", set(flagged))
-        n_sel = sum(1 for i in flagged if i in sel)
-        self.s(row, vx, f"{n_sel} of {len(flagged)} AI-enabled selected · SPACE toggles"[:max(1, w-26)],
-               curses.color_pair(C_DIM) if n_sel else curses.color_pair(C_RED))
+        mode = f.get("cred_mode", "all")
+        ox = vx
+        for k, text in (("all", f" ALL ({len(flagged)}) "), ("selected", " SELECTED ")):
+            a = curses.color_pair(C_GREEN_INV)|curses.A_BOLD if mode == k else curses.color_pair(C_DIM)
+            self.s(row, ox, text, a)
+            self.zone(row, ox, 1, len(text), "agent_issue_cred", k)
+            ox += len(text) + 1
+        if cur == "entries":
+            self.s(row, ox+1, "← →" + ("  ENTER: choose" if mode == "selected" else ""),
+                   curses.color_pair(C_DIM))
         row += 1
-        ec = min(f.get("ent_cursor", 0), len(flagged))
-        visible = 6  # rows of the checklist shown at once (ALL + entries), scrolled to the cursor
-        start = max(0, min(ec - visible + 1, len(flagged) + 1 - visible)) if len(flagged) + 1 > visible else 0
-        for r in range(start, min(len(flagged) + 1, start + visible)):
-            if r == 0:
-                on, text = n_sel == len(flagged), f"ALL ({len(flagged)})"
-            else:
-                e = self._entry_index[flagged[r - 1]]
-                on = flagged[r - 1] in sel
-                text = _safe_text(f"{e.get('system','')} / {e.get('username','')}  [{e.get('env','')}]")
-            a = curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM)
-            if cur == "entries" and r == ec:
-                a |= curses.A_REVERSE
-            self.s(row, vx, f"[{'x' if on else ' '}] {text}"[:max(1, w-26)], a)
-            self.zone(row, vx, 1, max(1, w-26), "agent_issue_entry", r)
-            row += 1
-        if start + visible < len(flagged) + 1:
-            self.s(row, vx, f"↓ {len(flagged) + 1 - start - visible} more", curses.color_pair(C_DIM))
-            row += 1
-        row += 1
+        if mode == "selected":
+            sel = f.get("selected") or set()
+            chosen = [self._entry_index[i] for i in flagged if i in sel]
+            names = ", ".join(_safe_text(f"{e.get('system','')}/{e.get('username','')} [{e.get('env','')}]")
+                              for e in chosen)
+            text = (f"{len(chosen)} of {len(flagged)}: {names}" if chosen
+                    else "none ticked · ENTER to choose")
+            self.s(row, vx, ellipsize(text, max(1, w-26)),
+                   curses.color_pair(C_GREEN) if chosen else curses.color_pair(C_RED))
+            self.zone(row, vx, 1, max(1, w-26), "agent_issue_pick")
+        else:
+            self.s(row, vx, "every AI-enabled entry, copied as it is now"[:max(1, w-26)],
+                   curses.color_pair(C_DIM))
+        row += 2
         if "programs" in fields:
             label("programs", "ALLOWED PROGRAMS", row)
             pv = f["programs"]
@@ -2309,6 +2332,108 @@ class VaultApp:
         self.s(row, x+22, "[ESC] Back", curses.color_pair(C_DIM))
         self.zone(row, x+22, 1, 10, "agent_back")
         self._draw_cfg_error(row+2, x, w)
+        if f.get("picker") is not None:
+            self._draw_cred_picker(flagged)
+        if f.get("info") is not None:
+            self._draw_cred_info()
+
+    def _popup_frame(self, bh, bw, color):
+        """Clear and frame a centred pop-up; clicks outside it do nothing."""
+        h, w = self.scr.getmaxyx()
+        bw, bh = max(20, min(bw, w - 2)), max(5, min(bh, h - 2))
+        bx, by = max(0, (w - bw) // 2), max(0, (h - bh) // 2)
+        self.zone(0, 0, h, w, "noop")
+        for r in range(by, by + bh):
+            self.s(r, bx, " " * bw, curses.color_pair(color))
+        self.draw_box(by, bx, bh, bw, color)
+        return by, bx, bh, bw
+
+    def _env_attr(self, env: str):
+        return curses.color_pair({"DEV": C_GREEN_INV, "TEST": C_YELLOW_INV,
+                                  "PROD": C_RED_INV}.get(env, C_GREEN_INV))
+
+    def _draw_cred_picker(self, flagged: list):
+        f = self.agent_issue
+        cursor = min(f["picker"].get("cursor", 0), max(0, len(flagged) - 1))
+        sel = f.get("selected") or set()
+        h, _ = self.scr.getmaxyx()
+        n = len(flagged)
+        vis = max(1, min(n, h - 12))
+        by, bx, bh, bw = self._popup_frame(vis + 7, 78, C_CYAN)
+        vis = max(1, min(vis, bh - 7))
+        tw = bw - 4
+        n_sel = sum(1 for i in flagged if i in sel)
+        self.s(by+1, bx+2, "SELECT CREDENTIALS", curses.color_pair(C_CYAN)|curses.A_BOLD)
+        self.s(by+1, bx+22, f"{n_sel} of {n} ticked", curses.color_pair(C_DIM))
+        sw, uw = max(8, (tw - 22) // 2), max(8, (tw - 22) - (tw - 22) // 2)
+        self.s(by+3, bx+2, f"    {'SYSTEM':<{sw}} {'USERNAME':<{uw}} ENV    TAG"[:tw], curses.color_pair(C_DIM))
+        top = min(max(0, cursor - vis + 1), max(0, n - vis))
+        for k, r in enumerate(range(top, min(n, top + vis))):
+            e = self._entry_index[flagged[r]]
+            on = flagged[r] in sel
+            y = by + 4 + k
+            attr = curses.color_pair(C_GREEN) if on else curses.color_pair(C_DIM)
+            if r == cursor:
+                attr |= curses.A_REVERSE
+            sysn = ellipsize(_safe_text(e.get("system", "")), sw)
+            user = ellipsize(_safe_text(e.get("username", "")), uw)
+            self.s(y, bx+2, f"[{'x' if on else ' '}] {sysn:<{sw}} {user:<{uw}}"[:tw], attr)
+            ex = bx + 2 + 4 + sw + 1 + uw + 1
+            env = str(e.get("env") or "DEV")
+            self.s(y, ex, f" {ellipsize(_safe_text(env), 5)} ", self._env_attr(env))
+            tag = _safe_text(e.get("tag") or "")
+            if tag and ex + 8 < bx + bw - 2:
+                self.s(y, ex + 8, ellipsize(tag, bx + bw - 3 - (ex + 8)), curses.color_pair(C_DIM))
+            self.zone(y, bx+1, 1, bw-2, "agent_pick_row", r)
+        if top > 0:
+            self.s(by+3, bx+bw-12, f"↑ {top} more", curses.color_pair(C_DIM))
+        if top + vis < n:
+            self.s(by+4+vis, bx+bw-12, f"↓ {n - top - vis} more", curses.color_pair(C_DIM))
+        foot = "SPACE tick  [A] all/none  [I] info  [ENTER] done"
+        self.s(by+bh-2, bx+2, foot[:tw], curses.color_pair(C_CYAN))
+        self.zone(by+bh-2, bx+2, 1, len(foot[:tw]), "agent_pick_done")
+
+    def _draw_cred_info(self):
+        inf = self.agent_issue["info"]
+        e = self._decrypt_entry(inf["idx"])
+        try:
+            lines = entry_info_lines(e, inf["show"])
+        finally:
+            e.clear()
+            del e
+        h, _ = self.scr.getmaxyx()
+        bw = min(78, self.scr.getmaxyx()[1] - 2)
+        vw = max(10, bw - 20)  # value column width
+        rows = []  # (label, text, shared, first line of the field)
+        for label, val, shared in lines:
+            parts = []
+            for ln in (val.split("\n") if val else [""]):
+                parts += wrap_fixed(_safe_text(ln), vw)
+            for j, part in enumerate(parts):
+                rows.append((label if j == 0 else "", part, shared, j == 0))
+            if not shared:
+                rows.append(("", "not shared with agents", None, False))
+        room = max(3, h - 8)
+        hidden = max(0, len(rows) - room)
+        rows = rows[:room]
+        by, bx, bh, bw = self._popup_frame(len(rows) + 5 + (1 if hidden else 0), bw, C_YELLOW)
+        name = dict((l, v) for l, v, _ in lines)
+        title = _safe_text(f"{name.get('SYSTEM', '')} / {name.get('USERNAME', '')}")
+        self.s(by+1, bx+2, ellipsize(title, bw - 14), curses.color_pair(C_YELLOW)|curses.A_BOLD)
+        env = name.get("ENVIRONMENT", "DEV")
+        self.s(by+1, bx+bw-3-len(env)-2, f" {env} ", self._env_attr(env))
+        for k, (label, text, shared, _first) in enumerate(rows):
+            y = by + 3 + k
+            self.s(y, bx+2, label, curses.color_pair(C_DIM))
+            col = (curses.color_pair(C_DIM) if shared is None or shared is False
+                   else curses.color_pair(C_GREEN))
+            self.s(y, bx+17, text, col)
+        if hidden:
+            self.s(by+3+len(rows), bx+17, f"… {hidden} more lines", curses.color_pair(C_DIM))
+        foot = f"[S] {'hide' if inf['show'] else 'show'} password  [ESC] back"
+        self.s(by+bh-2, bx+2, foot, curses.color_pair(C_CYAN))
+        self.zone(by+bh-2, bx+2, 1, 4 + 5 + 9, "agent_info_show")
+        self.zone(by+bh-2, bx+bw-14, 1, 12, "agent_info_close")
 
     def draw_agent_token(self, row, x, w):
         buf = self._agent_token_buf
@@ -2483,7 +2608,13 @@ class VaultApp:
             ht = (" Type list  ENTER:Save  ESC:Cancel " if self.agent_prog_edit is not None
                   else " ↑↓:Navigate  ENTER/SPACE:Toggle  ←→:Change  ESC:Back ")
         elif self.mode == "config" and self.cfg_mode == "agent_issue":
-            ht = " ↑↓:Fields  ←→:Expiry  ENTER:Issue  ESC:Back "
+            fi = self.agent_issue
+            if fi.get("info") is not None:
+                ht = " S:Show/hide password  ESC:Back to list "
+            elif fi.get("picker") is not None:
+                ht = " ↑↓:Move  SPACE:Tick  A:All/none  I:Info  ENTER/ESC:Done "
+            else:
+                ht = f" ↑↓:Fields  ←→:Change  ENTER:{'Save' if fi.get('edit_id') else 'Issue'}  ESC:Back "
         elif self.mode == "config" and self.cfg_mode == "agent_token_show":
             ht = " C:Copy token  S:Copy setup line  ESC/ENTER:Done (token is erased) "
         elif self.mode == "config" and self.cfg_mode != "menu":
@@ -2931,25 +3062,22 @@ class VaultApp:
         fields = self._agent_issue_fields(self._agent_cfg())
         f["field"] = min(f["field"], len(fields) - 1)
         cur = fields[f["field"]]
-        flagged = flagged_entry_indices(self._entry_index)
+        if f.get("info") is not None:
+            self._handle_cred_info_input(key)
+            return
+        if f.get("picker") is not None:
+            self._handle_cred_picker_input(key)
+            return
         if key == 27:
             self.cfg_mode = "agent"; self.cfg_error = ""; self.agent_issue = {}
-        elif cur == "entries" and key in (curses.KEY_DOWN, curses.KEY_UP, ord(" ")):
-            # Row 0 is ALL, rows 1..n are the AI-enabled entries.
-            n = len(flagged)
-            ec = min(f.get("ent_cursor", 0), n)
-            if key == curses.KEY_DOWN:
-                if ec < n:
-                    f["ent_cursor"] = ec + 1
-                else:
-                    f["field"] = (f["field"] + 1) % len(fields)
-            elif key == curses.KEY_UP:
-                if ec > 0:
-                    f["ent_cursor"] = ec - 1
-                else:
-                    f["field"] = (f["field"] - 1) % len(fields)
+        elif cur == "entries" and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            self._set_cred_mode("selected" if f.get("cred_mode", "all") == "all" else "all")
+        elif cur == "entries" and (key == ord(" ") or
+                                   (key == ord("\n") and f.get("cred_mode") == "selected")):
+            if f.get("cred_mode") == "selected":
+                self._open_cred_picker()
             else:
-                self._toggle_issue_entry(ec)
+                self._set_cred_mode("selected")
         elif key in (curses.KEY_DOWN, ord("\t")):
             f["field"] = (f["field"] + 1) % len(fields)
         elif key in (curses.KEY_UP, curses.KEY_BTAB):
@@ -3589,17 +3717,60 @@ class VaultApp:
         else:
             self.toast(f"{count} TOKENS REVOKED")
 
-    def _toggle_issue_entry(self, row: int):
-        """Credentials checklist: row 0 toggles ALL, row k toggles the k-th AI-enabled entry."""
+    def _set_cred_mode(self, mode: str):
+        """CREDENTIALS: "all", or "selected", which opens the picker. A selection
+        that is empty or covers everything starts the picker with nothing ticked."""
+        f = self.agent_issue
+        flagged = set(flagged_entry_indices(self._entry_index))
+        self.cfg_error = ""
+        if mode == "all":
+            f["cred_mode"], f["picker"] = "all", None
+            return
+        if f.get("cred_mode") != "selected":
+            sel = f.get("selected") or set()
+            if not sel or sel >= flagged:
+                f["selected"] = set()
+        f["cred_mode"] = "selected"
+        self._open_cred_picker()
+
+    def _open_cred_picker(self):
+        self.agent_issue["picker"] = {"cursor": 0}
+        self.agent_issue["info"] = None
+        self.cfg_error = ""
+
+    def _pick_toggle(self, row: int):
+        """Tick or untick the row-th AI-enabled entry in the picker."""
         f = self.agent_issue
         flagged = flagged_entry_indices(self._entry_index)
-        sel = f.setdefault("selected", set(flagged))
-        if row == 0:
-            f["selected"] = set() if sel >= set(flagged) else set(flagged)
-        elif 1 <= row <= len(flagged):
-            sel.symmetric_difference_update({flagged[row - 1]})
-        f["ent_cursor"] = row
-        self.cfg_error = ""
+        if 0 <= row < len(flagged):
+            f.setdefault("selected", set()).symmetric_difference_update({flagged[row]})
+            f["picker"]["cursor"] = row
+
+    def _handle_cred_picker_input(self, key):
+        f = self.agent_issue
+        p = f["picker"]
+        flagged = flagged_entry_indices(self._entry_index)
+        n = len(flagged)
+        p["cursor"] = min(p.get("cursor", 0), max(0, n - 1))
+        if key in (27, ord("\n")):
+            f["picker"] = None
+        elif key == curses.KEY_UP:
+            p["cursor"] = max(0, p["cursor"] - 1)
+        elif key == curses.KEY_DOWN:
+            p["cursor"] = min(max(0, n - 1), p["cursor"] + 1)
+        elif key == ord(" "):
+            self._pick_toggle(p["cursor"])
+        elif key in (ord("a"), ord("A")):
+            f["selected"] = set() if f.get("selected", set()) >= set(flagged) else set(flagged)
+        elif key in (ord("i"), ord("I")) and n:
+            f["info"] = {"idx": flagged[p["cursor"]], "show": False}
+
+    def _handle_cred_info_input(self, key):
+        f = self.agent_issue
+        if key in (ord("s"), ord("S")):
+            f["info"]["show"] = not f["info"]["show"]
+        elif key in (27, ord("\n"), ord("i"), ord("I")):
+            f["info"] = None
 
     def _agent_issue_fields(self, settings) -> list:
         if agent_flag(settings, "agent_restrict_commands"):
@@ -3630,8 +3801,9 @@ class VaultApp:
         self.agent_issue = {
             "name": str(rec.get("name", "")), "ttl": "keep", "field": 0,
             "programs": ", ".join(str(p) for p in rec.get("allowed_programs") or []),
-            "resolved": None, "warnings": [], "selected": selected, "ent_cursor": 0,
-            "edit_id": rec["id"], "keep_left": format_countdown(rec["expires"] - time.time()),
+            "resolved": None, "warnings": [], "selected": selected,
+            "cred_mode": "all" if selected == set(flagged_entry_indices(self._entry_index)) else "selected",
+            "picker": None, "info": None, "edit_id": rec["id"], "keep_left": format_countdown(rec["expires"] - time.time()),
         }
         self.cfg_mode = "agent_issue"
         self.cfg_error = ""
@@ -3642,8 +3814,8 @@ class VaultApp:
             "name": "", "ttl": TTL_KEYS[0], "field": 0,
             "programs": ", ".join(str(p) for p in progs) if isinstance(progs, list) else "",
             "resolved": None, "warnings": [],
-            # credentials checklist: every AI-enabled entry ticked ("ALL") by default
-            "selected": set(flagged_entry_indices(self._entry_index)), "ent_cursor": 0,
+            # CREDENTIALS: ALL (every AI-enabled entry) or SELECTED (ticked in a pop-up)
+            "cred_mode": "all", "selected": set(), "picker": None, "info": None,
         }
         self.cfg_mode = "agent_issue"
         self.cfg_error = ""
@@ -3659,8 +3831,9 @@ class VaultApp:
         if not idxs:
             self.cfg_error = "NO ENTRIES FLAGGED FOR AGENT ACCESS"
             return
-        selected = f.get("selected")
-        idxs = [i for i in idxs if selected is None or i in selected]
+        if f.get("cred_mode") == "selected":
+            selected = f.get("selected") or set()
+            idxs = [i for i in idxs if i in selected]
         if not idxs:
             self.cfg_error = "SELECT AT LEAST ONE CREDENTIAL"
             return
@@ -4412,9 +4585,24 @@ class VaultApp:
         elif action == "agent_issue_ttl":
             self.agent_issue["ttl"] = data
             self.agent_issue["field"] = 1
-        elif action == "agent_issue_entry":
+        elif action == "noop":
+            pass
+        elif action == "agent_issue_cred":
             self.agent_issue["field"] = self._agent_issue_fields(self._agent_cfg()).index("entries")
-            self._toggle_issue_entry(data)
+            if data == "selected" and self.agent_issue.get("cred_mode") == "selected":
+                self._open_cred_picker()
+            else:
+                self._set_cred_mode(data)
+        elif action == "agent_issue_pick":
+            self._open_cred_picker()
+        elif action == "agent_pick_row":
+            self._pick_toggle(data)
+        elif action == "agent_pick_done":
+            self.agent_issue["picker"] = None
+        elif action == "agent_info_show":
+            self.agent_issue["info"]["show"] = not self.agent_issue["info"]["show"]
+        elif action == "agent_info_close":
+            self.agent_issue["info"] = None
         elif action == "agent_issue_go":
             self._apply_agent_issue()
         elif action == "agent_back":

@@ -440,60 +440,145 @@ THREE = [{"system": "db", "username": "u", "password": "pw-db-123", "agent_acces
          {"system": "api", "username": "a", "password": "pw-api-123", "agent_access": True}]
 
 
-def test_issue_checklist_defaults_to_all_flagged(vi_home, monkeypatch):
+def _on_entries(vi, app):
+    app.agent_issue["field"] = app._agent_issue_fields(app._agent_cfg()).index("entries")
+
+
+def _issued_systems(app):
+    assert app.cfg_error == "", app.cfg_error
+    return [e["system"] for e in open_bundle(app._agent_token_buf.decode())[1]]
+
+
+def test_credentials_default_to_all(vi_home, monkeypatch):
     import vault_invaders as vi
     app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
     app._open_agent_issue()
-    assert app.agent_issue["selected"] == set(vi.flagged_entry_indices(app._entry_index))
-    assert len(app.agent_issue["selected"]) == 2
-    assert "entries" in app._agent_issue_fields(app._agent_cfg())
+    assert app.agent_issue["cred_mode"] == "all" and app.agent_issue["picker"] is None
+    app.agent_issue.update(name="all", programs="printenv")
+    app._apply_agent_issue()
+    assert _issued_systems(app) == ["db", "api"]  # every AI-enabled entry, never "web"
 
 
-def test_issue_only_checked_credentials_go_into_token(vi_home, monkeypatch):
+def test_choosing_selected_opens_picker_and_only_ticked_go_in(vi_home, monkeypatch):
     import vault_invaders as vi
     app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
     app._open_agent_issue()
     app.agent_issue.update(name="one", programs="printenv")
-    fields = app._agent_issue_fields(app._agent_cfg())
-    app.agent_issue["field"] = fields.index("entries")
-    app._handle_agent_issue_input(vi.curses.KEY_DOWN)   # cursor: ALL -> first entry (db)
-    app._handle_agent_issue_input(ord(" "))             # untick db
-    assert app.agent_issue["field"] == fields.index("entries")
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)       # ALL -> SELECTED
+    f = app.agent_issue
+    assert f["cred_mode"] == "selected" and f["picker"] is not None and f["selected"] == set()
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)        # picker cursor -> api
+    app._handle_agent_issue_input(ord(" "))                  # tick api
+    app._handle_agent_issue_input(ord("\n"))                 # done
+    assert f["picker"] is None and app.cfg_mode == "agent_issue"
     app._apply_agent_issue()
-    assert app.cfg_error == ""
-    _, ents = open_bundle(app._agent_token_buf.decode())
-    assert [e["system"] for e in ents] == ["api"]
+    assert _issued_systems(app) == ["api"]
 
 
-def test_issue_all_row_toggles_everything_and_empty_is_refused(vi_home, monkeypatch):
+def test_space_on_all_opens_picker_and_enter_reopens_it(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(ord(" "))
+    assert app.agent_issue["cred_mode"] == "selected" and app.agent_issue["picker"] is not None
+    app._handle_agent_issue_input(27)                        # ESC closes only the picker
+    assert app.agent_issue["picker"] is None and app.cfg_mode == "agent_issue"
+    app._handle_agent_issue_input(ord("\n"))                 # ENTER on SELECTED reopens it
+    assert app.agent_issue["picker"] is not None and app.cfg_mode == "agent_issue"
+
+
+def test_selected_with_nothing_ticked_is_refused_and_all_restores(vi_home, monkeypatch):
     import vault_invaders as vi
     app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
     app._open_agent_issue()
     app.agent_issue.update(name="none", programs="printenv")
-    app._toggle_issue_entry(0)                 # ALL off
-    assert app.agent_issue["selected"] == set()
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)
+    app._handle_agent_issue_input(27)
     app._apply_agent_issue()
     assert app.cfg_error == "SELECT AT LEAST ONE CREDENTIAL" and app.cfg_mode == "agent_issue"
-    app._toggle_issue_entry(2)                 # tick just api
-    app._toggle_issue_entry(0)                 # not all ticked -> ALL ticks everything
-    assert len(app.agent_issue["selected"]) == 2
+    app._handle_agent_issue_input(vi.curses.KEY_LEFT)        # back to ALL
+    assert app.agent_issue["cred_mode"] == "all" and app.agent_issue["picker"] is None
+    app._apply_agent_issue()
+    assert _issued_systems(app) == ["db", "api"]
 
 
-def test_issue_checklist_arrow_keys_leave_list_at_edges(vi_home, monkeypatch):
+def test_picker_a_ticks_all_then_none(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)
+    flagged = set(vi.flagged_entry_indices(app._entry_index))
+    app._handle_agent_issue_input(ord("a"))
+    assert app.agent_issue["selected"] == flagged
+    app._handle_agent_issue_input(ord("a"))
+    assert app.agent_issue["selected"] == set()
+
+
+def test_picker_i_opens_info_and_esc_returns_to_picker(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    app._open_agent_issue()
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)        # api
+    app._handle_agent_issue_input(ord("i"))
+    info = app.agent_issue["info"]
+    assert info is not None and app._entry_index[info["idx"]]["system"] == "api"
+    app._handle_agent_issue_input(ord("s"))                  # show password
+    assert app.agent_issue["info"]["show"] is True
+    app._handle_agent_issue_input(ord(" "))                  # keys inside info do not tick
+    assert app.agent_issue["selected"] == set()
+    app._handle_agent_issue_input(27)
+    assert app.agent_issue["info"] is None and app.agent_issue["picker"] is not None
+
+
+def test_entry_info_lines_masks_password_and_marks_unshared():
+    import vault_invaders as vi
+    e = {"system": "db", "username": "u", "password": "hunter2", "env": "PROD", "tag": "WORK",
+         "hostname": "db.internal", "port": "5432", "url": "", "description": "main",
+         "notes": "line1\nline2", "agent_access": True, "favorite": False}
+    lines = vi.entry_info_lines(e, show_password=False)
+    d = {label: (value, shared) for label, value, shared in lines}
+    assert d["ENVIRONMENT"] == ("PROD", True) and d["HOSTNAME"] == ("db.internal", True)
+    assert "hunter2" not in d["PASSWORD"][0] and d["PASSWORD"][1] is True
+    assert d["NOTES"] == ("line1\nline2", False) and d["DESCRIPTION"] == ("main", False)
+    assert "URL" not in d  # empty optional fields are left out
+    assert dict((l, v) for l, v, _ in vi.entry_info_lines(e, show_password=True))["PASSWORD"] == "hunter2"
+
+
+def test_up_down_on_credentials_move_between_fields(vi_home, monkeypatch):
     import vault_invaders as vi
     app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
     app._open_agent_issue()
     fields = app._agent_issue_fields(app._agent_cfg())
     ei = fields.index("entries")
     app.agent_issue["field"] = ei
-    app._handle_agent_issue_input(vi.curses.KEY_UP)          # at ALL: Up leaves to the previous field
+    app._handle_agent_issue_input(vi.curses.KEY_UP)
     assert app.agent_issue["field"] == ei - 1
-    app.agent_issue["field"], app.agent_issue["ent_cursor"] = ei, 2
-    app._handle_agent_issue_input(vi.curses.KEY_DOWN)        # at last entry: Down leaves to the next field
-    assert app.agent_issue["field"] == ei + 1
     app.agent_issue["field"] = ei
-    app._handle_agent_issue_input(ord("\t"))                 # Tab jumps to the next field directly
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)
     assert app.agent_issue["field"] == ei + 1
+
+
+def test_edit_prefill_uses_selected_mode_for_a_subset(vi_home, monkeypatch):
+    import vault_invaders as vi
+    app = _app(vi, vi_home, monkeypatch, entries=THREE, cfg={"agent_unattended": True})
+    _issue_via_ui(vi, app, "all")
+    app._open_agent_issue()                                  # second token: only api
+    app.agent_issue.update(name="sub", programs="printenv", cred_mode="selected",
+                           selected={vi.flagged_entry_indices(app._entry_index)[1]})
+    app._apply_agent_issue()
+    app.handle_config_input(27)
+    app.agent_cursor = _token_row(vi, 0); app._handle_agent_input(ord("\n"))
+    assert app.agent_issue["cred_mode"] == "all"
+    app.handle_config_input(27)
+    app.agent_cursor = _token_row(vi, 1); app._handle_agent_input(ord("\n"))
+    assert app.agent_issue["cred_mode"] == "selected" and app.agent_issue["picker"] is None
+    assert [app._entry_index[i]["system"] for i in app.agent_issue["selected"]] == ["api"]
 
 
 # ---- editing an existing token ----------------------------------------------
@@ -545,7 +630,11 @@ def test_edit_saves_in_place_and_token_keeps_working(vi_home, monkeypatch):
     app.agent_cursor = _token_row(vi)
     app._handle_agent_input(ord("\n"))
     app.agent_issue["name"] = "ci-renamed"
-    app._toggle_issue_entry(1)  # untick db, keep api
+    _on_entries(vi, app)
+    app._handle_agent_issue_input(vi.curses.KEY_RIGHT)  # ALL -> SELECTED (empty picker)
+    app._handle_agent_issue_input(vi.curses.KEY_DOWN)   # api
+    app._handle_agent_issue_input(ord(" "))             # tick api only
+    app._handle_agent_issue_input(27)                   # close picker
     app._apply_agent_issue()
     assert app.cfg_error == "" and app.cfg_mode == "agent" and app.agent_issue == {}
     hdr, ents = open_bundle(token)  # same token string, new contents
