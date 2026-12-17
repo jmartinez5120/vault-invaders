@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Scoped, token-keyed encrypted bundles holding only agent-flagged entries."""
 import base64
 import binascii

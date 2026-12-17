@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Vault Invaders MCP server for AI agents (stdio). See README, Agent Access."""
 import os
 import sys

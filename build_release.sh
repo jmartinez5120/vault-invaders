@@ -22,6 +22,9 @@ cp -R "$SCRIPT_DIR/vi_agent"      "$DIST/$NAME/"
 find "$DIST/$NAME/vi_agent" -name __pycache__ -prune -exec rm -rf {} +
 cp "$SCRIPT_DIR/install.sh"        "$DIST/$NAME/"
 cp "$SCRIPT_DIR/LICENSE"           "$DIST/$NAME/"
+for f in requirements.txt SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md CHANGELOG.md THIRD_PARTY_NOTICES.md; do
+  cp "$SCRIPT_DIR/$f" "$DIST/$NAME/"
+done
 cp "$SCRIPT_DIR/README.md"        "$DIST/$NAME/"
 cp "$SCRIPT_DIR/VERSION"          "$DIST/$NAME/"
 cp "$SCRIPT_DIR/vault_invaders.icns" "$DIST/$NAME/" 2>/dev/null || true

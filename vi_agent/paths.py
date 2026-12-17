@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Filesystem locations and safe-write helpers for agent access.
 
 Everything lives under ``agent_dir()`` (0700). Set ``VAULT_INVADERS_HOME`` to

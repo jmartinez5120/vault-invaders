@@ -2,6 +2,12 @@
 
 A terminal-based password manager with arcade-style UI and strong encryption.
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **Status:** pre-1.0 and **not independently audited**. It is built on well-reviewed primitives
+> (`cryptography`, `argon2-cffi`), but weigh that before trusting it with high-value secrets, and
+> keep a backup (Config → Export). Found a vulnerability? See [SECURITY.md](SECURITY.md).
+
 ```
     █     █     █        ██╗   ██╗ █████╗ ██╗   ██╗██╗  ████████╗
      █   █ █   █         ██║   ██║██╔══██╗██║   ██║██║  ╚══██╔══╝
@@ -41,12 +47,12 @@ time the vault is unlocked: older records stay readable, and new ones are hybrid
 - Password generator built in
 - Import/export support
 - Agent Access (opt-in): AI agents use credentials through a local MCP server, with per-request approval or scoped expiring tokens, plus an encrypted, tamper-evident audit trail
-- Space Invaders themed TUI
+- Retro arcade-themed TUI (inspired by classic space shooters)
 
 ## Requirements
 
 - Python 3.10+
-- macOS or Linux
+- macOS or Linux. `install.sh` targets macOS with zsh. On Linux, use the manual install below.
 
 ## Install
 
@@ -85,7 +91,7 @@ bash install.sh
 git clone https://github.com/jmartinez5120/vault-invaders.git
 cd vault-invaders
 python3 -m venv .venv
-.venv/bin/pip install cryptography==51.0.1 argon2-cffi==25.1.0 mcp==2.3.0
+.venv/bin/pip install -r requirements.txt
 .venv/bin/python3 vault_invaders.py
 ```
 
@@ -359,6 +365,23 @@ from the MCP server. An approved `run_with_secret` hands the values to whatever 
 connection, and the command shown in the modal is what that client *says* it will run. Approve
 only requests you expect, from a client you started.
 
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, running the tests
+(`python -m pytest`) and which changes need extra care. Everyone taking part is expected to follow
+the [Code of Conduct](CODE_OF_CONDUCT.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
+
+## Security
+
+Please **do not** report vulnerabilities in public issues. Use GitHub's private vulnerability
+reporting, as described in [SECURITY.md](SECURITY.md), which also lists what is in scope.
+
 ## License
 
-MIT
+Vault Invaders is released under the [MIT License](LICENSE). Copyright (c) 2026 John Robert Martinez.
+
+Third-party packages it installs (`cryptography`, `argon2-cffi`, `mcp`) are under their own
+permissive licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+"Space Invaders" is a trademark of TAITO Corporation. Vault Invaders is an independent project, not
+affiliated with or endorsed by TAITO.

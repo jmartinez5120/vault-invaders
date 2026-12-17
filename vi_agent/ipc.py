@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Unix-socket IPC between the unlocked TUI (server) and the MCP process (client).
 
 Framing: 4-byte big-endian length + UTF-8 JSON object. Every client is treated

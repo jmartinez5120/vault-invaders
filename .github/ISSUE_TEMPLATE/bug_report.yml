@@ -1,0 +1,41 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problem?** Stop here and report it privately (see SECURITY.md).
+        Never paste passwords, tokens, vault files, bundle files or audit log contents into an issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Open Config → ...\n2. Press ...\n3. See ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Vault Invaders version
+      description: Contents of the VERSION file, or the release name.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS, Python version and terminal
+      placeholder: "macOS 15.2, Python 3.12.4, iTerm2"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Vault / TUI, Agent Access (MCP server), Audit log, Install / release, Other]

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Run a command with vault fields injected into its environment; redact output."""
 import base64
 import os

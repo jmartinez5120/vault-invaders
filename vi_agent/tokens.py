@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Token registry operations. The registry (inside the agent state, which is
 encrypted with the master password) holds each live token's metadata and the
 token string itself, so a token can be edited in place; it never holds

@@ -48,7 +48,7 @@ if [[ ! -d "$VENV_DIR" ]]; then
 fi
 
 echo "  Installing dependencies ..."
-"$VENV_DIR/bin/pip" install "cryptography==51.0.1" "argon2-cffi==25.1.0" "mcp==2.3.0"
+"$VENV_DIR/bin/pip" install -r "$SCRIPT_DIR/requirements.txt"
 
 # ── Install alias ──────────────────────────────────────────
 if [[ ! -f "$ZSHRC" ]]; then

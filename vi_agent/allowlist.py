@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Command allowlist: resolve programs to real paths and gate them."""
 import os
 import shutil

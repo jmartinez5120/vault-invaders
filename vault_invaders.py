@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """
 ╔══════════════════════════════════════════════════════════════╗
 ║               V A U L T   I N V A D E R S                   ║

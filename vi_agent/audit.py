@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Sealed, hash-chained audit log.
 
 Records are sealed to a public key so agent processes can append but not

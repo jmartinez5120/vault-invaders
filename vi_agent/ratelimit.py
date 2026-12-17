@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Per-key sliding-window rate limiter (60-second window). A limit of 0 means
 unlimited. `limit` may be changed on a live limiter (an edited token)."""
 import time

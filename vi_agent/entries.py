@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """Entry lookup for agent requests. Agents only ever see ``public_view``s."""
 
 PUBLIC_KEYS = ("system", "username", "env", "tag")

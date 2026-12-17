@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 John Robert Martinez
 """MCP stdio server: what AI agents talk to.
 
 Each tool call picks a backend: the unlocked TUI over the agent socket
