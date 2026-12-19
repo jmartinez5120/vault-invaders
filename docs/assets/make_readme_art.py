@@ -224,9 +224,9 @@ def visible(spans, default, dur=None):
 ENTRIES = [
     dict(system="GitHub", username="octocat", env="DEV", fav=True, ai=False, tag="WORK",
          url="https://github.com/login", notes="2FA: hardware key in drawer"),
-    dict(system="AWS Console", username="deploy-bot", env="PROD", fav=False, ai=True),
-    dict(system="Postgres (prod)", username="app_rw", env="PROD", fav=False, ai=True, tag="SERVER",
-         hostname="db.internal.example", port="5432"),
+    dict(system="AWS Console", username="deploy-bot", env="PROD", fav=False, ai=False),
+    dict(system="Postgres (staging)", username="app_rw", env="TEST", fav=False, ai=True, tag="SERVER",
+         hostname="db.staging.example", port="5432"),
     dict(system="Gmail", username="player.one", env="DEV", fav=True, ai=False),
     dict(system="Stripe Dashboard", username="billing", env="TEST", fav=False, ai=False),
     dict(system="Home Router", username="admin", env="DEV", fav=False, ai=False),
@@ -328,7 +328,7 @@ def detail(e, reveal=False):
 def modal():
     bw = 66
     lines = [("claude-code (pid 48213) wants:", GREEN, False),
-             ("  run_with_secret  Postgres (prod) / app_rw  [PROD]", CYAN, True),
+             ("  run_with_secret  Postgres (staging) / app_rw  [TEST]", CYAN, True),
              ("  program: /opt/homebrew/bin/psql", GREEN, False),
              ("  $ psql -c 'select count(*) from orders'", GREEN, False),
              ("  fields: password", DIM, False),
@@ -438,7 +438,7 @@ def agents():
     # 1. The agent's request: names and field names only.
     b += [f'<rect x="44" y="166" width="238" height="176" rx="6" fill="{PANEL}" stroke="{EDGE}"/>',
           txt(52, 180, "model context", MUTED, 9)]
-    req = ["> run_with_secret(", "    system='Postgres (prod)',", "    command=['psql', '-c', ...],",
+    req = ["> run_with_secret(", "    system='Postgres (staging)',", "    command=['psql', '-c', ...],",
            "    env={'PGPASSWORD': 'password'})"]
     for i, line in enumerate(req):
         b += [at(0.3 + i * 0.2), txt(52, 198 + i * 15, line, GREEN if i == 0 else TEXT), "</g>"]

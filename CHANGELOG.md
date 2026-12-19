@@ -8,6 +8,8 @@ behavior, always with migration of existing vaults.
 ## [Unreleased]
 
 ### Added
+- Recommendation in the README not to share PROD credentials with AI agents; the examples
+  now use a staging database.
 - **Agent Access** (opt-in, off by default): AI agents use vault credentials through a local MCP
   stdio server (`vault_agent.py`).
   - Interactive mode: per-request approval modal (allow once, allow for session, deny, lock), with

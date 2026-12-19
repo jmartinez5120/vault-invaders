@@ -60,6 +60,14 @@ Redaction catches accidental leaks. The real controls are your approval and the 
 allowlist: an allowed program can still send the secret wherever its arguments point. Read
 [Agent Access](#agent-access) and its [threat model](#threat-model) before you turn it on.
 
+> [!WARNING]
+> **Recommendation: don't share PROD credentials with AI agents.** Leave entries marked `PROD`
+> unflagged, and deny agent requests for them. Give agents `DEV` or `TEST` credentials, or a
+> dedicated least-privilege account (a read-only database role, a narrowly scoped API key) that
+> you can rotate on its own. If you decide an agent truly needs a production secret, use
+> interactive mode, read the command, and allow it once: no session grants, and no tokens.
+> Use at your own discretion: you know your systems and how much risk you can accept.
+
 ## Encryption Stack
 
 - **Argon2id** key derivation (256 MB memory-hard)
@@ -189,6 +197,7 @@ Other settings on the same screen:
 **Flag the entries.** In the add/edit form, move to **AGENT ACCESS** and press SPACE. Flagged
 entries show an `AI` marker in the list. Only flagged entries can go into a token. In interactive
 mode an agent can ask for any entry, but every request still needs your approval.
+We recommend leaving `PROD` entries unflagged (see [the recommendation above](#built-for-agents)).
 
 **"Allow for session"** covers the same entry, the same agent connection, the same tool and the
 same resolved program until the vault locks. A different program asks again. Each command run
@@ -347,6 +356,10 @@ so a fully compromised process running as your user (malware) is out of scope.
   environment.
 - **Interactive mode trusts your approval.** There is no allowlist in interactive mode: you see
   the resolved program and full command line in the modal and decide.
+- **Production credentials raise the stakes of every limitation above.** A leaked token, an
+  allowlisted program pointed at the wrong host or a hasty approval costs far more with a PROD
+  secret behind it. Keep production credentials out of agent reach, and use DEV, TEST or
+  least-privilege accounts instead. Use at your own discretion.
 
 ### Sandbox your agent
 
