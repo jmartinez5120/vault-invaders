@@ -8,10 +8,11 @@
 
 <p align="center">
   <b>Vault Invaders</b> (<code>invade</code>) is a password manager that lives in your terminal:<br>
-  <b>fully offline</b>, layered encryption, an arcade-style UI, and <b>opt-in access for AI agents</b> that never see your secrets.
+  <b>fully offline</b>, layered encryption, an arcade-style UI, and <b>built for AI agents</b>: they use your credentials without ever seeing them.
 </p>
 
 <p align="center">
+  <a href="#built-for-agents">Built for agents</a> ·
   <a href="#encryption-stack">Encryption</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
@@ -28,6 +29,36 @@
 > **Status:** pre-1.0 and **not independently audited**. It is built on well-reviewed primitives
 > (`cryptography`, `argon2-cffi`), but weigh that before trusting it with high-value secrets, and
 > keep a backup (Config → Export). Found a vulnerability? See [SECURITY.md](SECURITY.md).
+
+## Built for agents
+
+<p align="center">
+  <img src="docs/assets/agents.svg" width="100%" alt="Animated diagram: an AI agent calls run_with_secret with only an entry name and a field name; Vault Invaders checks approval, the program allowlist and the rate limit and seals an audit record; the secret goes only into the child process's environment; the output comes back to the agent with the secret replaced by [REDACTED].">
+</p>
+
+Giving an AI agent a password usually means pasting it into the chat, where it stays in the model's
+context, logs and transcripts. Vault Invaders gives agents a safer path, through a local
+[MCP](https://modelcontextprotocol.io) server:
+
+- **The model gets results, never the secret.** The agent calls `run_with_secret` with an entry
+  name and a mapping such as `{"PGPASSWORD": "password"}`, which names a *field*, not a value. The
+  vault puts the secret only into the environment of the child process it starts. The agent gets
+  back the exit code and output, with the secret replaced by `[REDACTED]` (plain, base64 and
+  URL-encoded forms).
+- **You stay in control.** Every request needs your approval in the TUI. For unattended agents,
+  you issue a scoped, expiring token instead, covering only the entries and programs you choose.
+- **Bounded and recorded.** Access is read-only and rate-limited. Every request, allowed or
+  denied, goes into a hash-chained audit log sealed with X25519 + ML-KEM-1024.
+- **Local only.** The server runs over stdio and opens no network port. It is off until you turn it
+  on.
+
+```bash
+claude mcp add vault-invaders -- /path/to/vault-invaders/.venv/bin/python /path/to/vault-invaders/vault_agent.py
+```
+
+Redaction catches accidental leaks. The real controls are your approval and the token's program
+allowlist: an allowed program can still send the secret wherever its arguments point. Read
+[Agent Access](#agent-access) and its [threat model](#threat-model) before you turn it on.
 
 ## Encryption Stack
 

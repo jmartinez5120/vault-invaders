@@ -104,7 +104,7 @@ def hero():
 
     # Eyebrow, title, tagline, prompt, footer.
     b.append(f'<text x="148" y="78" font-size="11" letter-spacing="2.5" fill="{MUTED}">'
-             f'◆ OFFLINE PASSWORD VAULT</text>')
+             f'◆ OFFLINE VAULT · BUILT FOR AI AGENTS</text>')
     b.append(f'<text x="146" y="130" font-size="46" font-weight="700" fill="url(#tg)" '
              f'filter="url(#glow)" letter-spacing="1">VAULT INVADERS</text>')
     b.append(f'<text x="48" y="190" font-size="15" fill="{TEXT}">'
@@ -211,12 +211,13 @@ def R(col, row, ncols, fill, nrows=1):
             f'height="{nrows*LH:.1f}" fill="{fill}"/>')
 
 
-def visible(spans, default):
+def visible(spans, default, dur=None):
     """<g> shown only during the given (start, end) seconds of the loop."""
-    times = sorted({0.0, *[t for s in spans for t in s]})
+    dur = dur or DUR
+    times = sorted({0.0, *[min(t, dur) for s in spans for t in s]} - {dur})
     vals = ["1" if any(a <= t < b for a, b in spans) else "0" for t in times]
-    kt = ";".join(f"{t/DUR:.4f}" for t in times)
-    return (f'<g opacity="{default}"><animate attributeName="opacity" calcMode="discrete" dur="{DUR}s" '
+    kt = ";".join(f"{t/dur:.4f}" for t in times)
+    return (f'<g opacity="{default}"><animate attributeName="opacity" calcMode="discrete" dur="{dur}s" '
             f'repeatCount="indefinite" values="{";".join(vals)}" keyTimes="{kt}"/>')
 
 
@@ -390,8 +391,106 @@ def demo():
                "copying a password, and approving an AI agent request")
 
 
+# ── agents.svg: how run_with_secret keeps secrets out of the model ─────
+def agents():
+    W, H, D = 960, 420, 12.0
+    rnd = random.Random(42)
+    b = [f'<defs>{GLOW.format(s=2.5)}'
+         f'<linearGradient id="ag" x1="0" x2="1"><stop offset="0" stop-color="{GREEN}"/>'
+         f'<stop offset="1" stop-color="{CYAN}"/></linearGradient>'
+         f'<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
+         f'orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="{DIM}"/></marker></defs>',
+         f'<rect x="1" y="1" width="{W-2}" height="{H-2}" rx="16" fill="{PANEL}" stroke="{EDGE}" stroke-width="1.5"/>',
+         stars(rnd, 30, 12, 12, W - 12, 100),
+         f'<text x="40" y="46" font-size="11" letter-spacing="2.5" fill="{MUTED}">◆ BUILT FOR AI AGENTS</text>',
+         f'<text x="40" y="80" font-size="24" font-weight="700" fill="url(#ag)" filter="url(#glow)">'
+         f'Agents use your credentials. They never see them.</text>']
+
+    def at(t0, t1=None):
+        return visible([(t0, t1 if t1 is not None else D)], 0, D)
+
+    def txt(x, y, s, fill=TEXT, size=11, bold=False, opacity=None):
+        extra = (' font-weight="700"' if bold else "") + (f' opacity="{opacity}"' if opacity else "")
+        return f'<text x="{x}" y="{y}" font-size="{size}" fill="{fill}"{extra} xml:space="preserve">{escape(s)}</text>'
+
+    cards = [(32, 262, GREEN, "AI AGENT", "claude-code · cursor · any MCP client"),
+             (362, 236, CYAN, "VAULT INVADERS", "MCP server · stdio · read-only"),
+             (666, 262, YELLOW, "CHILD PROCESS", "/opt/homebrew/bin/psql")]
+    for x, w, c, title, sub in cards:
+        b += [f'<rect x="{x}" y="110" width="{w}" height="276" rx="12" fill="{BG}" stroke="{c}" '
+              f'stroke-opacity="0.45" stroke-width="1.5"/>',
+              txt(x + 14, 136, title, c, 13, True), txt(x + 14, 153, sub, MUTED, 10)]
+
+    # Arrows between the cards.
+    lanes = [(294, 362, 196, "request"), (598, 666, 222, "secret"),
+             (666, 598, 300, "output"), (362, 294, 330, "redacted")]
+    for x1, x2, y, label in lanes:
+        b.append(f'<line x1="{x1+4}" y1="{y}" x2="{x2-4 if x2 > x1 else x2+4}" y2="{y}" stroke="{DIM}" '
+                 f'stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#ah)"/>')
+        b.append(f'<text x="{(x1+x2)/2}" y="{y-7}" font-size="9" fill="{MUTED}" text-anchor="middle">{label}</text>')
+
+    def packet(x1, x2, y, t0, t1, col, r=4.5):
+        k0, k1 = t0 / D, t1 / D
+        return (at(t0, t1) + f'<circle r="{r}" cy="{y}" cx="{x1}" fill="{col}" filter="url(#glow)">'
+                f'<animate attributeName="cx" dur="{D}s" repeatCount="indefinite" calcMode="linear" '
+                f'values="{x1};{x1};{x2};{x2}" keyTimes="0;{k0:.4f};{k1:.4f};1"/></circle></g>')
+
+    # 1. The agent's request: names and field names only.
+    b += [f'<rect x="44" y="166" width="238" height="176" rx="6" fill="{PANEL}" stroke="{EDGE}"/>',
+          txt(52, 180, "model context", MUTED, 9)]
+    req = ["> run_with_secret(", "    system='Postgres (prod)',", "    command=['psql', '-c', ...],",
+           "    env={'PGPASSWORD': 'password'})"]
+    for i, line in enumerate(req):
+        b += [at(0.3 + i * 0.2), txt(52, 198 + i * 15, line, GREEN if i == 0 else TEXT), "</g>"]
+    b += [at(1.1), f'<text x="276" y="258" font-size="9" fill="{MUTED}" text-anchor="end">a field name, not a value ↑</text>', "</g>"]
+    b.append(packet(298, 358, 196, 1.2, 1.9, GREEN))
+
+    # 2. The vault's checks, then the secret goes to the child only.
+    checks = ["✓ approved: you or a token", "✓ program on the allowlist",
+              "✓ under the rate limit", "✓ audit record sealed"]
+    for i, line in enumerate(checks):
+        b += [at(2.1 + i * 0.4), txt(376, 184 + i * 20, line, CYAN if i == 0 else TEXT, 10.5), "</g>"]
+    b.append(packet(602, 662, 222, 3.8, 4.5, YELLOW, 5.5))
+
+    # 3. The child runs with the secret in its environment, and leaks it on stderr.
+    b += [txt(680, 182, "environment", MUTED, 9), txt(680, 200, "PGPASSWORD=", TEXT)]
+    b += [at(4.5, 9.4), txt(752, 200, "Tr0ub4dor&3-stapl3", YELLOW, 11, True), "</g>"]
+    b += [at(9.4), txt(752, 200, "(gone: process exited)", MUTED), "</g>"]
+    b += [txt(680, 232, "stdout", MUTED, 9)]
+    for i, line in enumerate([" count", "-------", "    42"]):
+        b += [at(4.9 + i * 0.15), txt(680, 250 + i * 14, line, TEXT), "</g>"]
+    b += [txt(680, 306, "stderr", MUTED, 9),
+          at(5.4), txt(680, 322, "debug: password=Tr0ub4dor&3-stapl3", RED), "</g>"]
+    b.append(packet(662, 602, 300, 5.8, 6.5, RED))
+
+    # 4. Redaction, then the cleaned result goes back to the agent.
+    b += [at(6.6), txt(376, 282, "✂ output redacted", YELLOW, 10.5, True), "</g>",
+          at(6.6, 7.3), txt(376, 300, "password=Tr0ub4dor&3-st…", RED, 10.5), "</g>",
+          at(7.3), txt(376, 300, "password=[REDACTED]", GREEN, 10.5), "</g>",
+          at(7.3), txt(376, 316, "plain · base64 · url-encoded", MUTED, 9), "</g>"]
+    b.append(packet(358, 298, 330, 7.6, 8.3, GREEN))
+    res = ["< exit_code: 0", "  stdout: count 42", "  stderr: password=[REDACTED]"]
+    for i, line in enumerate(res):
+        b += [at(8.4 + i * 0.2), txt(52, 290 + i * 15, line, GREEN if i == 0 else TEXT), "</g>"]
+
+    # Footers.
+    b += [f'<rect x="44" y="352" width="238" height="24" rx="5" fill="{GREEN}" fill-opacity="0.12" '
+          f'stroke="{GREEN}" stroke-opacity="0.6"/>',
+          txt(56, 368, "secret values in context: 0", GREEN, 10.5, True),
+          txt(376, 370, "◆ hash-chained · ML-KEM sealed", MUTED, 9.5),
+          txt(680, 370, "the only place the secret exists", MUTED, 9.5)]
+    b += [at(9.0), f'<rect x="44" y="352" width="238" height="24" rx="5" fill="none" stroke="{GREEN}" '
+          f'stroke-width="2" filter="url(#glow)"><animate attributeName="stroke-opacity" values="1;0.2;1" '
+          f'dur="1.2s" repeatCount="indefinite"/></rect></g>']
+    return svg(W, H, "\n".join(b),
+               "How Vault Invaders lets AI agents use credentials without seeing them: the agent asks "
+               "run_with_secret with field names, the vault checks approval, allowlist and rate limit and "
+               "audits, the secret goes only into the child process environment, and the output comes back "
+               "with the secret redacted")
+
+
 def main():
-    for name, fn in [("hero.svg", hero), ("badges.svg", badges), ("demo.svg", demo)]:
+    for name, fn in [("hero.svg", hero), ("badges.svg", badges), ("demo.svg", demo), ("agents.svg", agents)]:
         p = OUT / name
         p.write_text(fn(), encoding="utf-8")
         print(f"wrote {p} ({p.stat().st_size // 1024} KB)")

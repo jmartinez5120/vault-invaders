@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="420" viewBox="0 0 960 420" role="img" aria-label="How Vault Invaders lets AI agents use credentials without seeing them: the agent asks run_with_secret with field names, the vault checks approval, allowlist and rate limit and audits, the secret goes only into the child process environment, and the output comes back with the secret redacted" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+<title>How Vault Invaders lets AI agents use credentials without seeing them: the agent asks run_with_secret with field names, the vault checks approval, allowlist and rate limit and audits, the secret goes only into the child process environment, and the output comes back with the secret redacted</title>
+<defs><filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><linearGradient id="ag" x1="0" x2="1"><stop offset="0" stop-color="#39ff6a"/><stop offset="1" stop-color="#46dcff"/></linearGradient><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4d6157"/></marker></defs>
+<rect x="1" y="1" width="958" height="418" rx="16" fill="#0b1110" stroke="#1d2a27" stroke-width="1.5"/>
+<circle cx="610.5" cy="14.2" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.9s" begin="0.6s" repeatCount="indefinite"/></circle>
+<circle cx="107.9" cy="77.2" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.1s" begin="0.1s" repeatCount="indefinite"/></circle>
+<circle cx="99.7" cy="32.5" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.0s" begin="2.9s" repeatCount="indefinite"/></circle>
+<circle cx="668.4" cy="48.9" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.1s" begin="3.2s" repeatCount="indefinite"/></circle>
+<circle cx="18.1" cy="82.9" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="3.2s" begin="0.6s" repeatCount="indefinite"/></circle>
+<circle cx="908.0" cy="41.6" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="3.3s" begin="1.4s" repeatCount="indefinite"/></circle>
+<circle cx="333.9" cy="35.3" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.6s" begin="2.1s" repeatCount="indefinite"/></circle>
+<circle cx="922.8" cy="45.3" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.9s" begin="2.5s" repeatCount="indefinite"/></circle>
+<circle cx="818.6" cy="62.8" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.2s" begin="0.9s" repeatCount="indefinite"/></circle>
+<circle cx="282.9" cy="19.0" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.0s" begin="1.5s" repeatCount="indefinite"/></circle>
+<circle cx="436.4" cy="85.4" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="3.3s" begin="0.8s" repeatCount="indefinite"/></circle>
+<circle cx="261.9" cy="94.4" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.1s" begin="0.7s" repeatCount="indefinite"/></circle>
+<circle cx="694.5" cy="26.4" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.9s" begin="3.7s" repeatCount="indefinite"/></circle>
+<circle cx="656.1" cy="31.3" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.9s" begin="3.1s" repeatCount="indefinite"/></circle>
+<circle cx="226.4" cy="14.8" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="3.4s" begin="0.3s" repeatCount="indefinite"/></circle>
+<circle cx="866.7" cy="61.9" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.7s" begin="2.0s" repeatCount="indefinite"/></circle>
+<circle cx="840.1" cy="68.6" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.9s" begin="1.0s" repeatCount="indefinite"/></circle>
+<circle cx="537.4" cy="35.1" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.1s" begin="1.6s" repeatCount="indefinite"/></circle>
+<circle cx="217.3" cy="99.8" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.3s" begin="0.2s" repeatCount="indefinite"/></circle>
+<circle cx="114.6" cy="67.2" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.1s" begin="1.5s" repeatCount="indefinite"/></circle>
+<circle cx="569.8" cy="53.2" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.4s" begin="3.4s" repeatCount="indefinite"/></circle>
+<circle cx="22.7" cy="75.4" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.7s" begin="1.4s" repeatCount="indefinite"/></circle>
+<circle cx="286.7" cy="25.9" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.3s" begin="3.5s" repeatCount="indefinite"/></circle>
+<circle cx="258.5" cy="56.1" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="3.8s" begin="0.4s" repeatCount="indefinite"/></circle>
+<circle cx="597.3" cy="86.1" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.5s" begin="3.1s" repeatCount="indefinite"/></circle>
+<circle cx="516.9" cy="80.5" r="0.6" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.1s" begin="2.0s" repeatCount="indefinite"/></circle>
+<circle cx="116.7" cy="43.9" r="0.9" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="2.8s" begin="1.0s" repeatCount="indefinite"/></circle>
+<circle cx="543.0" cy="18.9" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="4.9s" begin="3.9s" repeatCount="indefinite"/></circle>
+<circle cx="510.6" cy="23.1" r="1.2" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.3s" begin="0.7s" repeatCount="indefinite"/></circle>
+<circle cx="505.9" cy="65.4" r="0.7" fill="#ffffff" opacity="0.5"><animate attributeName="opacity" values="0.15;0.9;0.15" dur="5.3s" begin="3.0s" repeatCount="indefinite"/></circle>
+<text x="40" y="46" font-size="11" letter-spacing="2.5" fill="#6f8f7c">◆ BUILT FOR AI AGENTS</text>
+<text x="40" y="80" font-size="24" font-weight="700" fill="url(#ag)" filter="url(#glow)">Agents use your credentials. They never see them.</text>
+<rect x="32" y="110" width="262" height="276" rx="12" fill="#070b0a" stroke="#39ff6a" stroke-opacity="0.45" stroke-width="1.5"/>
+<text x="46" y="136" font-size="13" fill="#39ff6a" font-weight="700" xml:space="preserve">AI AGENT</text>
+<text x="46" y="153" font-size="10" fill="#6f8f7c" xml:space="preserve">claude-code · cursor · any MCP client</text>
+<rect x="362" y="110" width="236" height="276" rx="12" fill="#070b0a" stroke="#46dcff" stroke-opacity="0.45" stroke-width="1.5"/>
+<text x="376" y="136" font-size="13" fill="#46dcff" font-weight="700" xml:space="preserve">VAULT INVADERS</text>
+<text x="376" y="153" font-size="10" fill="#6f8f7c" xml:space="preserve">MCP server · stdio · read-only</text>
+<rect x="666" y="110" width="262" height="276" rx="12" fill="#070b0a" stroke="#ffd640" stroke-opacity="0.45" stroke-width="1.5"/>
+<text x="680" y="136" font-size="13" fill="#ffd640" font-weight="700" xml:space="preserve">CHILD PROCESS</text>
+<text x="680" y="153" font-size="10" fill="#6f8f7c" xml:space="preserve">/opt/homebrew/bin/psql</text>
+<line x1="298" y1="196" x2="358" y2="196" stroke="#4d6157" stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#ah)"/>
+<text x="328.0" y="189" font-size="9" fill="#6f8f7c" text-anchor="middle">request</text>
+<line x1="602" y1="222" x2="662" y2="222" stroke="#4d6157" stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#ah)"/>
+<text x="632.0" y="215" font-size="9" fill="#6f8f7c" text-anchor="middle">secret</text>
+<line x1="670" y1="300" x2="602" y2="300" stroke="#4d6157" stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#ah)"/>
+<text x="632.0" y="293" font-size="9" fill="#6f8f7c" text-anchor="middle">output</text>
+<line x1="366" y1="330" x2="298" y2="330" stroke="#4d6157" stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#ah)"/>
+<text x="328.0" y="323" font-size="9" fill="#6f8f7c" text-anchor="middle">redacted</text>
+<rect x="44" y="166" width="238" height="176" rx="6" fill="#0b1110" stroke="#1d2a27"/>
+<text x="52" y="180" font-size="9" fill="#6f8f7c" xml:space="preserve">model context</text>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.0250"/>
+<text x="52" y="198" font-size="11" fill="#39ff6a" xml:space="preserve">&gt; run_with_secret(</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.0417"/>
+<text x="52" y="213" font-size="11" fill="#cfe3d6" xml:space="preserve">    system=&#x27;Postgres (prod)&#x27;,</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.0583"/>
+<text x="52" y="228" font-size="11" fill="#cfe3d6" xml:space="preserve">    command=[&#x27;psql&#x27;, &#x27;-c&#x27;, ...],</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.0750"/>
+<text x="52" y="243" font-size="11" fill="#cfe3d6" xml:space="preserve">    env={&#x27;PGPASSWORD&#x27;: &#x27;password&#x27;})</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.0917"/>
+<text x="276" y="258" font-size="9" fill="#6f8f7c" text-anchor="end">a field name, not a value ↑</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.1000;0.1583"/><circle r="4.5" cy="196" cx="298" fill="#39ff6a" filter="url(#glow)"><animate attributeName="cx" dur="12.0s" repeatCount="indefinite" calcMode="linear" values="298;298;358;358" keyTimes="0;0.1000;0.1583;1"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.1750"/>
+<text x="376" y="184" font-size="10.5" fill="#46dcff" xml:space="preserve">✓ approved: you or a token</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.2083"/>
+<text x="376" y="204" font-size="10.5" fill="#cfe3d6" xml:space="preserve">✓ program on the allowlist</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.2417"/>
+<text x="376" y="224" font-size="10.5" fill="#cfe3d6" xml:space="preserve">✓ under the rate limit</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.2750"/>
+<text x="376" y="244" font-size="10.5" fill="#cfe3d6" xml:space="preserve">✓ audit record sealed</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.3167;0.3750"/><circle r="5.5" cy="222" cx="602" fill="#ffd640" filter="url(#glow)"><animate attributeName="cx" dur="12.0s" repeatCount="indefinite" calcMode="linear" values="602;602;662;662" keyTimes="0;0.3167;0.3750;1"/></circle></g>
+<text x="680" y="182" font-size="9" fill="#6f8f7c" xml:space="preserve">environment</text>
+<text x="680" y="200" font-size="11" fill="#cfe3d6" xml:space="preserve">PGPASSWORD=</text>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.3750;0.7833"/>
+<text x="752" y="200" font-size="11" fill="#ffd640" font-weight="700" xml:space="preserve">Tr0ub4dor&amp;3-stapl3</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.7833"/>
+<text x="752" y="200" font-size="11" fill="#6f8f7c" xml:space="preserve">(gone: process exited)</text>
+</g>
+<text x="680" y="232" font-size="9" fill="#6f8f7c" xml:space="preserve">stdout</text>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.4083"/>
+<text x="680" y="250" font-size="11" fill="#cfe3d6" xml:space="preserve"> count</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.4208"/>
+<text x="680" y="264" font-size="11" fill="#cfe3d6" xml:space="preserve">-------</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.4333"/>
+<text x="680" y="278" font-size="11" fill="#cfe3d6" xml:space="preserve">    42</text>
+</g>
+<text x="680" y="306" font-size="9" fill="#6f8f7c" xml:space="preserve">stderr</text>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.4500"/>
+<text x="680" y="322" font-size="11" fill="#ff5f6d" xml:space="preserve">debug: password=Tr0ub4dor&amp;3-stapl3</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.4833;0.5417"/><circle r="4.5" cy="300" cx="662" fill="#ff5f6d" filter="url(#glow)"><animate attributeName="cx" dur="12.0s" repeatCount="indefinite" calcMode="linear" values="662;662;602;602" keyTimes="0;0.4833;0.5417;1"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.5500"/>
+<text x="376" y="282" font-size="10.5" fill="#ffd640" font-weight="700" xml:space="preserve">✂ output redacted</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.5500;0.6083"/>
+<text x="376" y="300" font-size="10.5" fill="#ff5f6d" xml:space="preserve">password=Tr0ub4dor&amp;3-st…</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.6083"/>
+<text x="376" y="300" font-size="10.5" fill="#39ff6a" xml:space="preserve">password=[REDACTED]</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.6083"/>
+<text x="376" y="316" font-size="9" fill="#6f8f7c" xml:space="preserve">plain · base64 · url-encoded</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1;0" keyTimes="0.0000;0.6333;0.6917"/><circle r="4.5" cy="330" cx="358" fill="#39ff6a" filter="url(#glow)"><animate attributeName="cx" dur="12.0s" repeatCount="indefinite" calcMode="linear" values="358;358;298;298" keyTimes="0;0.6333;0.6917;1"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.7000"/>
+<text x="52" y="290" font-size="11" fill="#39ff6a" xml:space="preserve">&lt; exit_code: 0</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.7167"/>
+<text x="52" y="305" font-size="11" fill="#cfe3d6" xml:space="preserve">  stdout: count 42</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.7333"/>
+<text x="52" y="320" font-size="11" fill="#cfe3d6" xml:space="preserve">  stderr: password=[REDACTED]</text>
+</g>
+<rect x="44" y="352" width="238" height="24" rx="5" fill="#39ff6a" fill-opacity="0.12" stroke="#39ff6a" stroke-opacity="0.6"/>
+<text x="56" y="368" font-size="10.5" fill="#39ff6a" font-weight="700" xml:space="preserve">secret values in context: 0</text>
+<text x="376" y="370" font-size="9.5" fill="#6f8f7c" xml:space="preserve">◆ hash-chained · ML-KEM sealed</text>
+<text x="680" y="370" font-size="9.5" fill="#6f8f7c" xml:space="preserve">the only place the secret exists</text>
+<g opacity="0"><animate attributeName="opacity" calcMode="discrete" dur="12.0s" repeatCount="indefinite" values="0;1" keyTimes="0.0000;0.7500"/>
+<rect x="44" y="352" width="238" height="24" rx="5" fill="none" stroke="#39ff6a" stroke-width="2" filter="url(#glow)"><animate attributeName="stroke-opacity" values="1;0.2;1" dur="1.2s" repeatCount="indefinite"/></rect></g>
+</svg>
