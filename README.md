@@ -1,23 +1,33 @@
-# Vault Invaders
+<p align="center">
+  <img src="docs/assets/hero.svg" width="100%" alt="Vault Invaders: an offline password vault for the terminal. Animated pixel padlock and a data-flow graph from the vault to vault.enc, token bundles, run_with_secret and the audit log.">
+</p>
 
-A terminal-based password manager with arcade-style UI and strong encryption.
+<p align="center">
+  <img src="docs/assets/badges.svg" alt="Python 3.10+ · macOS and Linux terminal · AES-256 + ChaCha20 · ML-KEM-1024 · no network · MIT license">
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+<p align="center">
+  <b>Vault Invaders</b> (<code>invade</code>) is a password manager that lives in your terminal:<br>
+  <b>fully offline</b>, layered encryption, an arcade-style UI, and <b>opt-in access for AI agents</b> that never see your secrets.
+</p>
+
+<p align="center">
+  <a href="#encryption-stack">Encryption</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#agent-access">Agent Access</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/demo.svg" width="100%" alt="Animated demo of the Vault Invaders terminal UI: browsing entries, revealing and copying a password, then approving an AI agent's run_with_secret request.">
+</p>
 
 > **Status:** pre-1.0 and **not independently audited**. It is built on well-reviewed primitives
 > (`cryptography`, `argon2-cffi`), but weigh that before trusting it with high-value secrets, and
 > keep a backup (Config → Export). Found a vulnerability? See [SECURITY.md](SECURITY.md).
-
-```
-    █     █     █        ██╗   ██╗ █████╗ ██╗   ██╗██╗  ████████╗
-     █   █ █   █         ██║   ██║██╔══██╗██║   ██║██║  ╚══██╔══╝
-     █████████████         ██║   ██║███████║██║   ██║██║     ██║
-    ███ ███████ ███        ╚██╗ ██╔╝██╔══██║██║   ██║██║     ██║
-   █████████████████        ╚████╔╝ ██║  ██║╚██████╔╝███████╗██║
-   █ █████████████ █         ╚═══╝  ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝
-   █ █           █ █
-        ██   ██              ▓▓ I N V A D E R S ▓▓
-```
 
 ## Encryption Stack
 

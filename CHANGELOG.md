@@ -23,6 +23,7 @@ behavior, always with migration of existing vaults.
 - Password field show/hide toggle (Ctrl+T).
 - Open-source project documents: SECURITY, CONTRIBUTING, CODE_OF_CONDUCT, THIRD_PARTY_NOTICES,
   issue and PR templates, SPDX license headers.
+- Animated README hero, badge row and TUI demo (SVG), and a social preview image.
 
 ### Changed
 - Python 3.10 or newer is now required.

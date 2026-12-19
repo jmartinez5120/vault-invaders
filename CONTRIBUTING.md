@@ -55,6 +55,7 @@ permissions or the audit log.
 | `vi_agent/` | Agent Access: tokens, bundles, allowlist, runner, IPC, audit log, MCP server. |
 | `tests/` | pytest suite. |
 | `docs/superpowers/` | Design spec and implementation plan for Agent Access. |
+| `docs/assets/` | README art and social preview, with the scripts that generate them (`make_readme_art.py`, standard library only; `make_social_preview.py`, needs Pillow). |
 | `install.sh`, `build_release.sh` | macOS installer and local release builder. |
 
 ## Changes that need extra care
