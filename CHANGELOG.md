@@ -7,6 +7,8 @@ behavior, always with migration of existing vaults.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 - Recommendation in the README not to share PROD credentials with AI agents; the examples
   now use a staging database.
@@ -64,7 +66,8 @@ behavior, always with migration of existing vaults.
 - Initial release: encrypted vault, macOS installer, security hardening, release distribution
   with SHA-256 checksums.
 
-[Unreleased]: https://github.com/jmartinez5120/vault-invaders/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jmartinez5120/vault-invaders/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jmartinez5120/vault-invaders/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jmartinez5120/vault-invaders/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jmartinez5120/vault-invaders/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jmartinez5120/vault-invaders/compare/v0.2.1...v0.3.0
